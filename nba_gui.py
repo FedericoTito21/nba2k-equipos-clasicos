@@ -21,7 +21,7 @@ import datetime
 import queue
 import threading
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import pandas as pd
 
@@ -548,14 +548,15 @@ class App:
     # --------------------------------------------------------------- Consultas
     def construir_consultas(self):
         t = self.tab_consultas
+        self.mis_consultas = nba_db.cargar_mis_consultas()
+        self.ultima_consulta = None          # DataFrame del último resultado
+
         barra = ttk.Frame(t, style="Panel.TFrame", padding=14)
         barra.pack(fill="x", pady=(10, 8))
         ttk.Label(barra, text="Consulta", style="PanelSub.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(barra, text="Temporada", style="PanelSub.TLabel").grid(
+        ttk.Label(barra, text="Temporada (:temporada)", style="PanelSub.TLabel").grid(
             row=0, column=1, sticky="w", padx=(12, 0))
-        self.cb_consulta = ttk.Combobox(barra, values=list(nba_db.CONSULTAS), width=36,
-                                        state="readonly")
-        self.cb_consulta.current(0)
+        self.cb_consulta = ttk.Combobox(barra, width=36, state="readonly")
         self.cb_consulta.grid(row=1, column=0, sticky="w")
         self.cb_cons_temp = ttk.Combobox(barra, values=self.temporadas[::-1], width=10,
                                          state="readonly")
@@ -563,45 +564,174 @@ class App:
         self.cb_cons_temp.grid(row=1, column=1, sticky="w", padx=(12, 0))
         ttk.Button(barra, text="Ejecutar", style="Accion.TButton",
                    command=self.ejecutar_consulta).grid(row=1, column=2, padx=(14, 0))
-        self.cb_consulta.bind("<<ComboboxSelected>>", self.ejecutar_consulta)
+        ttk.Button(barra, text="Exportar CSV", command=self.exportar_consulta).grid(
+            row=1, column=3, padx=(8, 0))
+        self.cb_consulta.bind("<<ComboboxSelected>>", self.al_elegir_consulta)
         self.cb_cons_temp.bind("<<ComboboxSelected>>", self.ejecutar_consulta)
 
         cuerpo = ttk.Frame(t)
         cuerpo.pack(fill="both", expand=True)
+
+        # Editor de SQL (a la derecha; se coloca antes para que conserve su ancho)
+        lado = ttk.Frame(cuerpo, style="Panel.TFrame")
+        lado.pack(side="right", fill="y", padx=(10, 0))
+        acciones = ttk.Frame(lado, style="Panel.TFrame", padding=(8, 8, 8, 0))
+        acciones.pack(fill="x")
+        for texto, accion in (("Guardar como…", self.guardar_consulta), ("Borrar", self.borrar_consulta),
+                              ("Restaurar", self.restaurar_consulta), ("Tablas y columnas", self.ver_tablas)):
+            b = ttk.Button(acciones, text=texto, command=accion, padding=(8, 4))
+            b.pack(side="left", padx=(0, 6))
+            if texto == "Borrar":
+                self.btn_borrar_consulta = b
+        ttk.Label(lado, style="PanelSub.TLabel", padding=(10, 8, 10, 0),
+                  text="SQL editable · Ctrl+Enter para ejecutar · solo lectura").pack(anchor="w")
+        self.txt_sql = tk.Text(lado, width=46, bg=PANEL, fg=TEXTO, insertbackground=TEXTO,
+                               relief="flat", font=("Consolas", 10), wrap="word", padx=10,
+                               pady=10, undo=True)
+        self.txt_sql.pack(fill="both", expand=True)
+        for tecla in ("<Control-Return>", "<F5>"):
+            self.txt_sql.bind(tecla, lambda e: (self.ejecutar_consulta(), "break")[1])
+        # Ctrl+A selecciona todo (en Tk, por defecto, va al principio de la línea)
+        for tecla in ("<Control-a>", "<Control-A>"):
+            self.txt_sql.bind(tecla, lambda e: (self.txt_sql.tag_add("sel", "1.0", "end-1c"),
+                                                self.txt_sql.mark_set("insert", "end-1c"), "break")[2])
+
         self.marco_consulta = ttk.Frame(cuerpo, style="Panel.TFrame")
         self.marco_consulta.pack(side="left", fill="both", expand=True)
         self.tv_consulta = None
 
-        # El SQL que se ejecuta, para ver cómo está hecha cada consulta
-        self.txt_sql = tk.Text(cuerpo, width=58, bg=PANEL, fg=TEXTO_2, relief="flat",
-                               font=("Consolas", 9), wrap="word", padx=10, pady=10)
-        self.txt_sql.pack(side="right", fill="y", padx=(10, 0))
+        self.refrescar_lista_consultas(list(nba_db.CONSULTAS)[0])
+        self.al_elegir_consulta()
+
+    # Las consultas del usuario salen con ★ delante
+    def _es_mia(self, etiqueta):
+        return etiqueta.startswith("★ ")
+
+    def _sql_guardado(self, etiqueta):
+        if self._es_mia(etiqueta):
+            return self.mis_consultas.get(etiqueta[2:], "")
+        return nba_db.CONSULTAS.get(etiqueta, "").strip()
+
+    def refrescar_lista_consultas(self, elegir=None):
+        etiquetas = list(nba_db.CONSULTAS) + [f"★ {n}" for n in sorted(self.mis_consultas)]
+        self.cb_consulta["values"] = etiquetas
+        self.cb_consulta.set(elegir if elegir in etiquetas else etiquetas[0])
+
+    def al_elegir_consulta(self, _evt=None):
+        etiqueta = self.cb_consulta.get()
+        self.txt_sql.delete("1.0", "end")
+        self.txt_sql.insert("1.0", self._sql_guardado(etiqueta))
+        self.txt_sql.edit_reset()
+        self.btn_borrar_consulta.state(["!disabled"] if self._es_mia(etiqueta) else ["disabled"])
         self.ejecutar_consulta()
 
     def ejecutar_consulta(self, _evt=None):
-        nombre = self.cb_consulta.get()
+        """Ejecuta lo que haya en el editor (editado o no)."""
+        sql = self.txt_sql.get("1.0", "end").strip()
+        if not sql:
+            return
         try:
-            res = nba_db.consulta(self.con, nombre, self.cb_cons_temp.get())
+            res, hay_mas = nba_db.ejecutar_sql(self.con, sql, self.cb_cons_temp.get())
         except Exception as e:      # error de SQL: se avisa en vez de cerrar la app
             messagebox.showwarning(APP_TITULO, f"Error en la consulta:\n\n{e}")
             return
-
-        self.txt_sql.config(state="normal")
-        self.txt_sql.delete("1.0", "end")
-        self.txt_sql.insert("1.0", nba_db.CONSULTAS[nombre].strip())
-        self.txt_sql.config(state="disabled")
+        self.ultima_consulta = res
 
         # Las columnas cambian en cada consulta: se rehace la tabla
         if self.tv_consulta is not None:
             self.tv_consulta.master.destroy()
-        cols = list(res.columns)
-        anchos = [170 if res[c].dtype == object and c != "Pos" else 80 for c in cols]
+        cols, vistas = [], set()
+        for c in res.columns:                # nombres repetidos (p. ej. SELECT * con JOIN)
+            nombre, n = str(c) or "?", 2
+            while nombre in vistas:
+                nombre, n = f"{c} ({n})", n + 1
+            vistas.add(nombre)
+            cols.append(nombre)
+        # Texto ancho y números estrechos (con pandas 3 el texto ya no es dtype object)
+        anchos = [60 if pd.api.types.is_numeric_dtype(res.iloc[:, i]) or c in ("Pos", "Equipo", "Tm")
+                  else 150 for i, c in enumerate(cols)]
         marco, self.tv_consulta = tabla(self.marco_consulta, cols, anchos, alto=18)
+        for c, ancho in zip(cols, anchos):       # anchos fijos: si no, Tk encoge la de texto
+            self.tv_consulta.column(c, width=ancho, minwidth=ancho, stretch=False)
         marco.pack(fill="both", expand=True)
         for i, fila in enumerate(res.itertuples(index=False)):
             self.tv_consulta.insert("", "end", tags=["par"] if i % 2 else [],
                                     values=["—" if pd.isna(v) else v for v in fila])
-        self.estado.set(f"{nombre}: {len(res)} filas.")
+        editada = sql != self._sql_guardado(self.cb_consulta.get()).strip()
+        self.estado.set(f"{self.cb_consulta.get()}{' (editada)' if editada else ''}: {len(res)} filas"
+                        + (f" (se muestran las primeras {nba_db.MAX_FILAS})." if hay_mas else "."))
+
+    def guardar_consulta(self):
+        actual = self.cb_consulta.get()
+        nombre = simpledialog.askstring(APP_TITULO, "Nombre de la consulta:", parent=self.root,
+                                        initialvalue=actual[2:] if self._es_mia(actual) else "")
+        if not nombre or not nombre.strip():
+            return
+        nombre = nombre.strip()
+        if nombre in nba_db.CONSULTAS:
+            messagebox.showwarning(APP_TITULO, "Ya hay una consulta del programa con ese nombre. "
+                                               "Elige otro.")
+            return
+        if nombre in self.mis_consultas and not messagebox.askyesno(
+                APP_TITULO, f"Ya tienes una consulta llamada «{nombre}». ¿Quieres reemplazarla?"):
+            return
+        self.mis_consultas[nombre] = self.txt_sql.get("1.0", "end").strip()
+        try:
+            nba_db.guardar_mis_consultas(self.mis_consultas)
+        except OSError as e:
+            messagebox.showwarning(APP_TITULO, f"No se pudo guardar la consulta:\n\n{e}")
+            return
+        self.refrescar_lista_consultas(f"★ {nombre}")
+        self.btn_borrar_consulta.state(["!disabled"])
+        self.estado.set(f"Consulta «{nombre}» guardada.")
+
+    def borrar_consulta(self):
+        actual = self.cb_consulta.get()
+        if not self._es_mia(actual):
+            return
+        if not messagebox.askyesno(APP_TITULO, f"¿Borrar la consulta «{actual[2:]}»?"):
+            return
+        self.mis_consultas.pop(actual[2:], None)
+        try:
+            nba_db.guardar_mis_consultas(self.mis_consultas)
+        except OSError as e:
+            messagebox.showwarning(APP_TITULO, f"No se pudo borrar la consulta:\n\n{e}")
+            return
+        self.refrescar_lista_consultas()
+        self.al_elegir_consulta()
+
+    def restaurar_consulta(self):
+        """Vuelve al SQL guardado de la consulta elegida (deshace lo editado)."""
+        self.al_elegir_consulta()
+
+    def ver_tablas(self):
+        v = tk.Toplevel(self.root)
+        v.title("Tablas y columnas")
+        v.configure(bg=FONDO)
+        v.geometry("760x520")
+        ayuda = ("Puedes usar :temporada (la temporada elegida arriba). Los nombres con "
+                 "símbolos van entre comillas dobles: \"FG%\", \"3P\", \"WS/48\".\n"
+                 "La vista v_estadisticas ya une las tablas y trae las métricas (MS, FDS, MG…).\n\n")
+        txt = tk.Text(v, bg=PANEL, fg=TEXTO, relief="flat", font=("Consolas", 10), wrap="word",
+                      padx=12, pady=12)
+        sb = ttk.Scrollbar(v, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(fill="both", expand=True)
+        txt.insert("1.0", ayuda + nba_db.descripcion_tablas(self.con))
+        txt.config(state="disabled")
+
+    def exportar_consulta(self):
+        if self.ultima_consulta is None or self.ultima_consulta.empty:
+            messagebox.showinfo(APP_TITULO, "Primero ejecuta una consulta con resultados.")
+            return
+        sugerido = self.cb_consulta.get().replace("★ ", "").replace("/", "-") + ".csv"
+        ruta = filedialog.asksaveasfilename(defaultextension=".csv", initialfile=sugerido,
+                                            filetypes=[("CSV", "*.csv")])
+        if not ruta:
+            return
+        self.ultima_consulta.to_csv(ruta, index=False, sep=";", encoding="utf-8-sig", decimal=",")
+        self.estado.set(f"Exportado a {ruta}")
 
     def dibujar(self, res):
         c = self.grafico

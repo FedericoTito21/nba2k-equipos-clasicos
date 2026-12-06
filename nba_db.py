@@ -10,10 +10,13 @@ El resto de módulos no tocan SQL directamente: usan estas funciones.
   * leer(con)         -> DataFrame con todo, para los cálculos de nba_core
   * consulta(con, …)  -> las consultas de la pestaña "Consultas"
 """
+import json
 import os
+import pathlib
 import shutil
 import sqlite3
 import sys
+import time
 
 import pandas as pd
 
@@ -105,11 +108,17 @@ def _esquema_actual(con):
     return any(c[1] == "bref_id" for c in con.execute("PRAGMA table_info(jugadores)"))
 
 
+def uri_solo_lectura(ruta):
+    """URI para abrir una base de datos en solo lectura (funciona también con
+    rutas de Windows con espacios: 'file:///C:/Users/…/nba.db?mode=ro')."""
+    return pathlib.Path(ruta).resolve().as_uri() + "?mode=ro"
+
+
 def _version(ruta):
     """(esquema al día, última temporada, nº de filas) de una nba.db, para
     saber cuál es más nueva."""
     try:
-        con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+        con = sqlite3.connect(uri_solo_lectura(ruta), uri=True)
         try:
             return (_esquema_actual(con),) + tuple(
                 con.execute("SELECT MAX(temporada), COUNT(*) FROM estadisticas").fetchone())
@@ -398,7 +407,82 @@ LIMIT 25;""",
 
 def consulta(con, nombre, temporada=None):
     """Ejecuta una de CONSULTAS y devuelve un DataFrame."""
-    return pd.read_sql_query(CONSULTAS[nombre], con, params={"temporada": temporada})
+    return ejecutar_sql(con, CONSULTAS[nombre], temporada)[0]
+
+
+# ---------------------------------------------------------------------------
+# Consultas escritas por el usuario
+# ---------------------------------------------------------------------------
+MAX_FILAS = 2000             # filas que se muestran como mucho
+SEGUNDOS_MAX = 15            # una consulta que tarde más se para
+
+
+def ejecutar_sql(con, sql, temporada=None, max_filas=MAX_FILAS, segundos=SEGUNDOS_MAX):
+    """Ejecuta SQL (también el que escribe el usuario) en SOLO LECTURA: una
+    consulta mal escrita no puede borrar ni cambiar datos. :temporada es la
+    temporada elegida. Devuelve (DataFrame, hay_mas_filas)."""
+    ruta = con.execute("PRAGMA database_list").fetchone()[2]
+    ro = sqlite3.connect(uri_solo_lectura(ruta), uri=True)
+    try:
+        ro.execute("PRAGMA query_only = ON")
+        limite = time.monotonic() + segundos
+        ro.set_progress_handler(lambda: time.monotonic() > limite, 20000)
+        try:
+            cur = ro.execute(sql, {"temporada": temporada})
+            if cur.description is None:
+                raise ValueError("Solo se pueden hacer consultas que devuelvan datos (SELECT o WITH).")
+            filas = cur.fetchmany(max_filas + 1)
+        except sqlite3.OperationalError as e:
+            texto = str(e)
+            if "interrupted" in texto:
+                texto = f"La consulta tardaba más de {segundos} s y se ha parado."
+            elif "readonly" in texto or "query_only" in texto or "read-only" in texto:
+                texto = "Las consultas son de solo lectura: no se pueden cambiar ni borrar datos."
+            raise ValueError(texto) from None
+        except (sqlite3.Warning, sqlite3.ProgrammingError) as e:
+            if "one statement" in str(e):          # varias sentencias separadas por ;
+                raise ValueError("Escribe una sola consulta (sin varias separadas por «;»).") from None
+            raise ValueError(str(e)) from None
+        columnas = [d[0] for d in cur.description]
+        return pd.DataFrame(filas[:max_filas], columns=columnas), len(filas) > max_filas
+    finally:
+        ro.close()
+
+
+def ruta_mis_consultas():
+    return os.path.join(carpeta_usuario(), "mis_consultas.json")
+
+
+def cargar_mis_consultas():
+    """{nombre: sql} de las consultas guardadas por el usuario. Van aparte de
+    nba.db para que no se pierdan cuando se rehace la base de datos."""
+    try:
+        with open(ruta_mis_consultas(), encoding="utf-8") as f:
+            datos = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return {str(k): str(v) for k, v in datos.items()} if isinstance(datos, dict) else {}
+
+
+def guardar_mis_consultas(consultas):
+    ruta = ruta_mis_consultas()
+    os.makedirs(os.path.dirname(ruta), exist_ok=True)
+    temporal = ruta + ".tmp"
+    with open(temporal, "w", encoding="utf-8") as f:
+        json.dump(consultas, f, ensure_ascii=False, indent=2)
+    os.replace(temporal, ruta)
+
+
+def descripcion_tablas(con):
+    """Texto con las tablas, la vista y sus columnas (ayuda para escribir SQL)."""
+    lineas = []
+    for nombre, tipo in con.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') "
+                                    "AND name NOT LIKE 'sqlite_%' ORDER BY type, name"):
+        cols = [c[1] for c in con.execute(f'PRAGMA table_info("{nombre}")')]
+        lineas.append(f"{nombre} ({'vista' if tipo == 'view' else 'tabla'}):")
+        lineas.append("    " + ", ".join(f'"{c}"' if not c.isidentifier() else c for c in cols))
+        lineas.append("")
+    return "\n".join(lineas)
 
 
 # ---------------------------------------------------------------------------
