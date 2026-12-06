@@ -16,7 +16,7 @@ Trabaja sobre una **base de datos SQLite** con más de 22.000 temporadas de juga
 - **Equipo histórico**: eliges una temporada y un equipo, y para cada jugador te da su valoración (MS), su equivalente actual, alternativas y el porcentaje de parecido. No repite equivalentes dentro de un mismo equipo. Se puede exportar a CSV.
 - **Jugador**: compara un jugador concreto con los de la temporada que elijas, te dice en qué estadísticas se parece más y calcula su rol (tirador, anotador, defensor…).
 - **Datos siempre al día**: al abrirse (como mucho una vez cada 12 horas) descarga en segundo plano de Basketball-Reference la temporada en curso, la anterior y las que falten o estén incompletas. También hay un botón «Actualizar datos». No hace falta recompilar: el `.exe` guarda la copia actualizada en `%LOCALAPPDATA%\NBA2K Equipos Clasicos`.
-- **Consultas**: rankings sacados con SQL (mejores temporadas de la historia, plantillas con más Hall of Fame, evolución del triple…), mostrando al lado el SQL que se ejecuta.
+- **Consultas**: rankings sacados con SQL (mejores temporadas de la historia, plantillas con más Hall of Fame, evolución del triple…). El SQL se ve al lado y **se puede editar**: escribe tu consulta, ejecútala con Ctrl+Enter y guárdala con un nombre (sale con ★). Se ejecutan en solo lectura, así que no pueden cambiar los datos; «Tablas y columnas» enseña qué hay en la base de datos. Tus consultas se guardan en `mis_consultas.json` (en `%LOCALAPPDATA%\NBA2K Equipos Clasicos`), aparte de los datos.
 
 ## Base de datos
 
