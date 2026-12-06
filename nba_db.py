@@ -11,13 +11,16 @@ El resto de módulos no tocan SQL directamente: usan estas funciones.
   * consulta(con, …)  -> las consultas de la pestaña "Consultas"
 """
 import os
+import shutil
 import sqlite3
 import sys
+import unicodedata
 
 import pandas as pd
 
 ARCHIVO_BD = "nba.db"
 ARCHIVO_ESQUEMA = "schema.sql"
+NOMBRE_APP = "NBA2K Equipos Clasicos"   # carpeta de datos del usuario
 ANIO_MODERNO = 1980          # desde 1980-81 se considera era Moderna
 
 EQUIPOS = {
@@ -64,6 +67,13 @@ _ESTADISTICAS = [
 ]
 
 
+def clave_nombre(n):
+    """'Manu Ginóbili' y 'Manu Ginobili' son el mismo jugador: sin tildes,
+    sin puntos y en minúsculas."""
+    n = unicodedata.normalize("NFKD", str(n))
+    return "".join(c for c in n if not unicodedata.combining(c)).replace(".", "").lower().strip()
+
+
 def _col_sql(c):
     if c in _ESPECIALES:
         return _ESPECIALES[c]
@@ -90,13 +100,70 @@ def ruta_recurso(nombre):
     return os.path.join(candidatas[0], nombre)
 
 
+def carpeta_usuario():
+    """Carpeta donde el .exe guarda su copia actualizable de nba.db
+    (%LOCALAPPDATA%\\NBA2K Equipos Clasicos en Windows)."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, NOMBRE_APP)
+
+
+def _version(ruta):
+    """(última temporada, nº de filas) de una nba.db, para saber cuál es más nueva."""
+    try:
+        con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
+        try:
+            return con.execute("SELECT MAX(temporada), COUNT(*) FROM estadisticas").fetchone()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return ("", 0)
+
+
+def _empaquetada(ruta):
+    """True si la ruta está dentro del .exe (carpeta temporal, se borra al cerrar)."""
+    meipass = getattr(sys, "_MEIPASS", None)
+    return bool(meipass) and os.path.abspath(ruta).startswith(os.path.abspath(meipass))
+
+
+def ruta_bd():
+    """La nba.db que se usa:
+    * Desde el código: la de la carpeta del .py.
+    * Con el .exe: la que haya junto al .exe; si no, la más nueva entre la copia
+      actualizada del usuario y la que va dentro del .exe (así, al bajar un .exe
+      nuevo con datos más recientes, se usan esos)."""
+    if not getattr(sys, "frozen", False):
+        return ruta_recurso(ARCHIVO_BD)
+    junto = os.path.join(os.path.dirname(sys.executable), ARCHIVO_BD)
+    if os.path.exists(junto):
+        return junto
+    dentro = os.path.join(getattr(sys, "_MEIPASS", ""), ARCHIVO_BD)
+    usuario = os.path.join(carpeta_usuario(), ARCHIVO_BD)
+    if os.path.exists(usuario) and (not os.path.exists(dentro) or _version(usuario) >= _version(dentro)):
+        return usuario
+    return dentro
+
+
+def ruta_bd_escribible():
+    """nba.db donde se pueden guardar datos nuevos. Si la que se usa es la de
+    dentro del .exe, primero se copia a la carpeta del usuario."""
+    ruta = ruta_bd()
+    if _empaquetada(ruta):
+        destino = os.path.join(carpeta_usuario(), ARCHIVO_BD)
+        os.makedirs(os.path.dirname(destino), exist_ok=True)
+        temporal = destino + ".tmp"
+        shutil.copy2(ruta, temporal)
+        os.replace(temporal, destino)          # o se copia entera o no se copia
+        ruta = destino
+    return ruta
+
+
 def conectar(ruta=None, crear=False):
     """Abre nba.db. Con crear=True crea el archivo y las tablas si no existen."""
-    ruta = ruta or ruta_recurso(ARCHIVO_BD)
+    ruta = ruta or ruta_bd()
     if not crear and not os.path.exists(ruta):
         raise FileNotFoundError(f"No existe la base de datos {ruta}. "
                                 "Créala con actualizar_datos.py o nba_db.py.")
-    con = sqlite3.connect(ruta)
+    con = sqlite3.connect(ruta, timeout=15)
     con.execute("PRAGMA foreign_keys = ON")
     if crear:
         with open(ruta_recurso(ARCHIVO_ESQUEMA), encoding="utf-8") as f:
@@ -115,6 +182,13 @@ def guardar(con, df):
     """Guarda las temporadas de `df` (columnas de Basketball-Reference: Name,
     Season, Tm, Lg, HOF, G, PTS…). Las temporadas que ya existían se reemplazan
     enteras. Todo va en una transacción: si algo falla no se guarda nada."""
+    # Si ya existe el mismo jugador escrito con o sin tildes, se usa ese nombre
+    # (así no aparece dos veces, como pasaba con Ginóbili / Ginobili)
+    existentes = {}
+    for (n,) in con.execute("SELECT nombre FROM jugadores ORDER BY id"):
+        existentes.setdefault(clave_nombre(n), n)
+    df = df.copy()
+    df["Name"] = [existentes.get(clave_nombre(n), n) for n in df["Name"]]
     df = df.drop_duplicates(subset=["Name", "Season", "Tm"], keep="first")
     cols = [c for c in COLUMNAS if c in df.columns]
     temporadas = sorted(df["Season"].unique())
@@ -129,7 +203,9 @@ def guardar(con, df):
              for t in temporadas])
 
         # Un jugador es Hall of Fame si lo es en cualquiera de sus filas
-        hof = df.groupby("Name")["HOF"].max() if "HOF" in df.columns else {}
+        hof = (df["HOF"].map(lambda v: bool(v) if pd.notna(v) else False)
+               .groupby(df["Name"]).max()
+               if "HOF" in df.columns else {})
         con.executemany(
             """INSERT INTO jugadores (nombre, hof) VALUES (?, ?)
                ON CONFLICT (nombre) DO UPDATE SET hof = MAX(hof, excluded.hof)""",
@@ -158,6 +234,80 @@ def leer(con):
     return df.drop(columns="Fila")
 
 
+def leer_meta(con, clave):
+    """Valor guardado en la tabla meta (None si no existe; las bases de datos
+    antiguas ni siquiera tienen la tabla)."""
+    try:
+        fila = con.execute("SELECT valor FROM meta WHERE clave = ?", (clave,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return fila[0] if fila else None
+
+
+def guardar_meta(con, clave, valor):
+    with con:
+        con.execute("INSERT OR REPLACE INTO meta (clave, valor) VALUES (?, ?)", (clave, str(valor)))
+
+
+def marcar_hof(con, nombres):
+    """Marca como Hall of Fame a los jugadores de la lista (no desmarca a nadie).
+    Devuelve cuántos jugadores de la base de datos están marcados en total."""
+    # Sin distinguir tildes: "Drazen Petrovic" = "Dražen Petrović"
+    buscados = {clave_nombre(n) for n in nombres}
+    ids = [(i,) for i, n in con.execute("SELECT id, nombre FROM jugadores") if clave_nombre(n) in buscados]
+    with con:
+        con.executemany("UPDATE jugadores SET hof = 1 WHERE id = ?", ids)
+    return con.execute("SELECT SUM(hof) FROM jugadores").fetchone()[0] or 0
+
+
+def unificar_duplicados(con):
+    """Junta los jugadores repetidos con y sin tildes (venían así del Excel):
+    se queda con el nombre con tildes y borra las filas repetidas."""
+    grupos = {}
+    for i, n in con.execute("SELECT id, nombre FROM jugadores"):
+        grupos.setdefault(clave_nombre(n), []).append((i, n))
+    unidos = 0
+    with con:
+        for filas in grupos.values():
+            if len(filas) < 2:
+                continue
+            # El que tiene tildes (más caracteres no ASCII) es el bueno
+            filas.sort(key=lambda f: -sum(ord(ch) > 127 for ch in f[1]))
+            bueno = filas[0][0]
+            for malo, _ in filas[1:]:
+                # Filas que el bueno ya tiene (misma temporada y equipo): sobran
+                con.execute("""DELETE FROM estadisticas WHERE jugador_id = ? AND EXISTS (
+                                 SELECT 1 FROM estadisticas b WHERE b.jugador_id = ?
+                                 AND b.temporada = estadisticas.temporada AND b.equipo = estadisticas.equipo)""",
+                            (malo, bueno))
+                con.execute("UPDATE estadisticas SET jugador_id = ? WHERE jugador_id = ?", (bueno, malo))
+                con.execute("UPDATE jugadores SET hof = MAX(hof, (SELECT hof FROM jugadores WHERE id = ?)) "
+                            "WHERE id = ?", (malo, bueno))
+                con.execute("DELETE FROM jugadores WHERE id = ?", (malo,))
+                unidos += 1
+    return unidos
+
+
+def borrar_sin_estadisticas(con):
+    """Borra jugadores que se han quedado sin ninguna fila (nombres antiguos
+    del Excel que al volver a descargar llegan escritos de otra forma)."""
+    with con:
+        return con.execute("""DELETE FROM jugadores WHERE NOT EXISTS (
+                                SELECT 1 FROM estadisticas e WHERE e.jugador_id = jugadores.id)""").rowcount
+
+
+def resumen_temporadas(con):
+    """{'1957-58': (99, 8, 0), …}: filas, equipos (sin TOT) y traspasados que
+    solo tienen la fila TOT, sin las de cada equipo (datos incompletos)."""
+    return {t: (n, e, h) for t, n, e, h in con.execute(
+        """SELECT temporada, COUNT(*),
+                  COUNT(DISTINCT CASE WHEN equipo <> 'TOT' THEN equipo END),
+                  SUM(equipo = 'TOT' AND NOT EXISTS (
+                      SELECT 1 FROM estadisticas x WHERE x.jugador_id = e.jugador_id
+                      AND x.temporada = e.temporada AND x.equipo <> 'TOT'))
+           FROM estadisticas e GROUP BY temporada""")}
+
+
 def filas_por_temporada(con):
     """{'1957-58': 98, …} para saber qué temporadas están incompletas."""
     return dict(con.execute(
@@ -169,14 +319,15 @@ def filas_por_temporada(con):
 # ---------------------------------------------------------------------------
 CONSULTAS = {
     "Mejores jugadores de la temporada": """
--- Top 25 por MS en la temporada elegida (mínimo 40 partidos).
+-- Top 25 por MS en la temporada elegida (mínimo 40 partidos, o la
+-- misma proporción si la temporada está a medias: 40 de 82).
 -- Si un jugador fue traspasado, solo cuenta su fila total (TOT).
 SELECT "Name" AS Jugador, "Tm" AS Equipo, "Pos", "G" AS PJ,
        ROUND("PTS", 1) AS PTS, ROUND("TRB", 1) AS REB, ROUND("AST", 1) AS AST,
        ROUND("MS", 1) AS MS
 FROM v_estadisticas v
 WHERE "Season" = :temporada
-  AND "G" >= 40
+  AND "G" >= MIN(40, (SELECT MAX(g) FROM estadisticas WHERE temporada = :temporada) * 40 / 82)
   AND ("Tm" = 'TOT' OR NOT EXISTS (
         SELECT 1 FROM v_estadisticas t
         WHERE t."Name" = v."Name" AND t."Season" = v."Season" AND t."Tm" = 'TOT'))

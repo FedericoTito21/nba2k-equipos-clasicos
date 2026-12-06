@@ -7,16 +7,18 @@ nba.db (la crea si no existe). Las temporadas que ya estaban se reemplazan.
 Uso (en tu PC, con Internet):
 
     pip install pandas lxml
-    python actualizar_datos.py              -> rellena temporadas incompletas
-                                               y añade las nuevas que existan
+    python actualizar_datos.py              -> rellena temporadas que faltan o
+                                               están incompletas, añade las
+                                               nuevas y refresca las dos últimas
     python actualizar_datos.py 1970 2026    -> solo esas temporadas
                                                (1970 = 1969-70, 2026 = 2025-26)
 
-Respeta el límite de Basketball-Reference (máx. 20 peticiones/minuto): espera
-4 segundos entre descargas. Son 3 páginas por temporada.
+Respeta el límite de Basketball-Reference: espera 8 segundos entre descargas
+(unos 35 s por temporada, son 3 páginas). Con menos espera la web no da error,
+pero empieza a responder muy despacio.
 
-Después de actualizar, vuelve a compilar el .exe para que lleve los datos nuevos
-(o copia nba.db junto al .exe: si existe, se usa esa).
+El programa (nba_gui.py / el .exe) también usa este módulo: al abrirse
+descarga solo las temporadas recientes, en segundo plano, sin recompilar nada.
 """
 import datetime
 import io
@@ -25,12 +27,20 @@ import time
 import urllib.error
 import urllib.request
 
+import lxml.html
 import pandas as pd
 
 import nba_db
 
-ESPERA = 4.0                 # segundos entre peticiones
-MIN_FILAS = 150              # por debajo de esto la temporada está incompleta
+
+def _print(msg):
+    print(msg, flush=True)          # que el progreso se vea al momento en la consola
+
+ESPERA = 8.0                 # segundos entre peticiones (con 4, la web empezaba a
+                             # responder muy despacio a partir de la 3.ª temporada)
+MIN_POR_EQUIPO = 6           # menos jugadores por equipo = temporada incompleta
+                             # (las completas tienen 10-15; en los años 50 había
+                             # menos equipos, así que no vale un mínimo fijo de filas)
 PRIMER_ANIO = 1947           # 1946-47 (BAA)
 
 RENOMBRAR = {"Player": "Name", "Team": "Tm", "Tm": "Tm", "TS%": "TSP"}
@@ -45,11 +55,17 @@ def etiqueta(anio_fin):
     return f"{anio_fin - 1}-{str(anio_fin)[-2:]}"
 
 
+def ultimo_anio():
+    """anio_fin de la temporada más reciente que puede existir (empiezan en octubre)."""
+    hoy = datetime.date.today()
+    return hoy.year + (1 if hoy.month >= 10 else 0)
+
+
 def liga(anio_fin):
     return "BAA" if anio_fin <= 1949 else "NBA"
 
 
-def descargar_tabla(anio_fin, tipo):
+def descargar_tabla(anio_fin, tipo, aviso=_print, intentos=3):
     url = f"https://www.basketball-reference.com/leagues/{liga(anio_fin)}_{anio_fin}_{tipo}.html"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (NBA2K Equipos Clasicos)"})
     try:
@@ -58,10 +74,14 @@ def descargar_tabla(anio_fin, tipo):
     except urllib.error.HTTPError as e:
         if e.code == 404:
             return None
-        if e.code == 429:
-            print("   Basketball-Reference pide esperar (429). Pausa de 60 s…")
-            time.sleep(60)
-            return descargar_tabla(anio_fin, tipo)
+        if e.code == 429 and intentos > 1:
+            try:
+                pausa = min(int(e.headers.get("Retry-After", 60)), 600)
+            except (TypeError, ValueError):
+                pausa = 60
+            aviso(f"Basketball-Reference pide esperar (429). Pausa de {pausa} s…")
+            time.sleep(pausa)
+            return descargar_tabla(anio_fin, tipo, aviso, intentos - 1)
         raise
     finally:
         time.sleep(ESPERA)
@@ -79,23 +99,56 @@ def descargar_tabla(anio_fin, tipo):
     return t.rename(columns=RENOMBRAR)
 
 
-def temporada(anio_fin):
-    print(f"-> {etiqueta(anio_fin)}")
-    pg = descargar_tabla(anio_fin, "per_game")
+URL_HOF = "https://www.basketball-reference.com/awards/hof.html"
+
+
+def salon_de_la_fama():
+    """Nombres de los miembros del Hall of Fame que jugaron en la NBA/ABA (los
+    que tienen ficha de jugador en Basketball-Reference), sea cual sea la
+    categoría por la que entraron. Basketball-Reference ya no los marca con
+    "*" en las tablas de temporadas, así que se saca de su lista oficial."""
+    req = urllib.request.Request(URL_HOF, headers={"User-Agent": "Mozilla/5.0 (NBA2K Equipos Clasicos)"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            html = r.read().decode("utf-8", errors="replace")
+    finally:
+        time.sleep(ESPERA)
+    doc = lxml.html.fromstring(html.replace("<!--", "").replace("-->", ""))
+    nombres = set()
+    for celda in doc.xpath("//td[@data-stat='name_full']"):
+        if celda.xpath(".//a[starts-with(@href, '/players/')]"):
+            nombre = (celda.text or "").replace("\xa0", " ").strip()
+            if nombre:
+                nombres.add(nombre)
+    return nombres
+
+
+def temporada(anio_fin, aviso=_print):
+    aviso(f"Descargando {etiqueta(anio_fin)}…")
+    pg = descargar_tabla(anio_fin, "per_game", aviso)
     if pg is None:
-        print("   no existe en Basketball-Reference (todavía).")
+        aviso(f"{etiqueta(anio_fin)} no existe en Basketball-Reference (todavía).")
         return None
-    tot = descargar_tabla(anio_fin, "totals")
-    adv = descargar_tabla(anio_fin, "advanced")
+    tot = descargar_tabla(anio_fin, "totals", aviso)
+    adv = descargar_tabla(anio_fin, "advanced", aviso)
+    if tot is None or adv is None:
+        raise ValueError("faltan tablas en Basketball-Reference")
 
     clave = ["Name", "Tm"]
-    for t in (pg, tot, adv):
-        t["Name"] = (t["Name"].astype(str).str.replace("*", "", regex=False).str.strip())
+    # Basketball-Reference marca con "*" a los del Hall of Fame
+    hof = set(pg.loc[pg["Name"].astype(str).str.contains("*", regex=False), "Name"]
+              .astype(str).str.replace("*", "", regex=False).str.strip())
+    def normalizar(t):
+        t = t.copy()
+        t["Name"] = t["Name"].astype(str).str.replace("*", "", regex=False).str.strip()
         t["Tm"] = t["Tm"].astype(str).replace({"2TM": "TOT", "3TM": "TOT", "4TM": "TOT", "5TM": "TOT"})
-        t.drop_duplicates(subset=clave, inplace=True)
+        return t.drop_duplicates(subset=clave)
 
-    base = pg[["Name", "Age", "Tm", "Pos", "G", "GS"] +
-              [c for c in POR_PARTIDO + PORCENTAJES if c in pg.columns]].copy()
+    pg, tot, adv = normalizar(pg), normalizar(tot), normalizar(adv)
+
+    # En las primeras temporadas no existen algunas columnas (GS, MP…)
+    base = pg[[c for c in ["Name", "Age", "Tm", "Pos", "G", "GS"] + POR_PARTIDO + PORCENTAJES
+               if c in pg.columns]].copy()
     tot_cols = [c for c in POR_PARTIDO if c in tot.columns]
     tot = tot[clave + tot_cols].rename(columns={c: f"{c}_tot" for c in tot_cols})
     adv = adv[clave + [c for c in AVANZADAS if c in adv.columns]]
@@ -106,46 +159,97 @@ def temporada(anio_fin):
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["Season"] = etiqueta(anio_fin)
     df["Lg"] = liga(anio_fin)
-    df["Pos"] = df["Pos"].fillna("").astype(str)
-    df["HOF"] = False
-    print(f"   {len(df)} jugadores")
+    df["Pos"] = df["Pos"].fillna("").astype(str) if "Pos" in df.columns else ""
+    df["HOF"] = df["Name"].isin(hof)
+    aviso(f"{etiqueta(anio_fin)}: {len(df)} jugadores")
     return df
 
 
+def anios_pendientes(con, recientes=False):
+    """Temporadas a descargar, de la más nueva a la más antigua: siempre las dos
+    últimas (la que está en curso cambia cada día) y las que faltan o están
+    incompletas. Con recientes=True solo desde la última temporada guardada."""
+    resumen = nba_db.resumen_temporadas(con)
+    ultimo = ultimo_anio()
+    desde = PRIMER_ANIO
+    if recientes and resumen:
+        desde = max(nba_db._anio(t) for t in resumen) + 1     # '2024-25' -> 2025
+
+    def incompleta(a):
+        filas, equipos, solo_tot = resumen.get(etiqueta(a), (0, 0, 0))
+        return (filas == 0 or filas < MIN_POR_EQUIPO * max(equipos, 1)
+                or solo_tot > 0)      # traspasados sin sus filas por equipo
+
+    return [a for a in range(ultimo, desde - 1, -1) if a >= ultimo - 1 or incompleta(a)]
+
+
+def actualizar(ruta=None, anios=None, recientes=False, aviso=_print):
+    """Descarga las temporadas y las guarda en la base de datos de `ruta`.
+    Devuelve (temporadas actualizadas, nº de errores). Si no hay conexión se
+    para enseguida. Solo apunta la fecha de actualización si todo fue bien."""
+    con = nba_db.conectar(ruta, crear=True)
+    try:
+        unidos = nba_db.unificar_duplicados(con)
+        if unidos:
+            aviso(f"Unificados {unidos} jugadores repetidos con y sin tildes.")
+        anios = anios or anios_pendientes(con, recientes)
+        aviso("Temporadas a descargar: " + (", ".join(etiqueta(a) for a in anios) or "ninguna"))
+
+        hechas, errores = [], 0
+        for a in anios:
+            try:
+                t = temporada(a, aviso)
+            except urllib.error.HTTPError as e:      # la web responde, pero con error
+                aviso(f"Basketball-Reference devuelve error {e.code}"
+                      + (" (demasiadas peticiones: prueba más tarde)." if e.code == 429 else "."))
+                errores += 1
+                break
+            except urllib.error.URLError as e:       # sin Internet
+                aviso(f"Sin conexión con Basketball-Reference ({getattr(e, 'reason', e)}).")
+                errores += 1
+                break
+            except Exception as e:                   # una temporada fallida no para el resto
+                aviso(f"ERROR en {etiqueta(a)}: {e}")
+                errores += 1
+                continue
+            if t is not None and len(t):
+                # Se guarda cada temporada en cuanto llega (en su transacción):
+                # si se corta a medias, lo descargado ya no se pierde.
+                # El Hall of Fame sale del "*" de Basketball-Reference y el que ya
+                # había se conserva (nba_db.guardar no lo borra, solo lo añade).
+                nba_db.guardar(con, t)
+                hechas.append(t["Season"].iloc[0])
+
+        nba_db.borrar_sin_estadisticas(con)
+        if not errores:
+            # Hall of Fame: una página más, con la lista oficial
+            try:
+                total = nba_db.marcar_hof(con, salon_de_la_fama())
+                aviso(f"Hall of Fame: {total} jugadores marcados.")
+            except Exception as e:
+                aviso(f"No se pudo leer el Hall of Fame: {e}")
+                errores += 1
+        if not errores:
+            nba_db.guardar_meta(con, "ultima_actualizacion",
+                                datetime.datetime.now().isoformat(timespec="seconds"))
+        return sorted(hechas), errores
+    finally:
+        con.close()
+
+
 def main():
-    con = nba_db.conectar(crear=True)
-    if len(sys.argv) > 1:
-        anios = [int(a) for a in sys.argv[1:]]
-    else:
-        filas = nba_db.filas_por_temporada(con)
-        hoy = datetime.date.today()
-        ultimo = hoy.year + (1 if hoy.month >= 10 else 0)    # la temporada empieza en octubre
-        anios = [a for a in range(PRIMER_ANIO, ultimo + 1)
-                 if filas.get(etiqueta(a), 0) < MIN_FILAS]
-        print("Temporadas a descargar:", ", ".join(etiqueta(a) for a in anios) or "ninguna")
-
-    nuevas = []
-    for a in anios:
-        try:
-            t = temporada(a)
-        except Exception as e:                       # una temporada fallida no para el resto
-            print(f"   ERROR en {etiqueta(a)}: {e}")
-            continue
-        if t is not None and len(t):
-            nuevas.append(t)
-
-    if not nuevas:
-        print("Nada que actualizar.")
-        return
-
-    # La marca de Hall of Fame que ya había se conserva (nba_db.guardar no la
-    # borra nunca, solo la añade)
-    nuevas = pd.concat(nuevas, ignore_index=True)
-    n = nba_db.guardar(con, nuevas)
+    anios = [int(a) for a in sys.argv[1:]] or None
+    hechas, errores = actualizar(anios=anios)
+    con = nba_db.conectar()
     total = sum(nba_db.filas_por_temporada(con).values())
     con.close()
-    print(f"OK -> {nba_db.ARCHIVO_BD}: {n} filas nuevas ({total} en total). "
-          f"Temporadas actualizadas: {', '.join(sorted(set(nuevas['Season'])))}")
+    if hechas:
+        print(f"OK -> {nba_db.ARCHIVO_BD}: {total} filas en total. "
+              f"Temporadas actualizadas: {', '.join(hechas)}")
+    else:
+        print("Nada que actualizar.")
+    if errores:
+        print(f"Hubo {errores} error(es): revisa los mensajes de arriba.")
 
 
 if __name__ == "__main__":

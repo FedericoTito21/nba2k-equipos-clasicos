@@ -69,6 +69,12 @@ CREATE TABLE IF NOT EXISTS estadisticas (
     UNIQUE (jugador_id, temporada, equipo)
 );
 
+-- Datos de control (p. ej. cuándo se actualizó por última vez)
+CREATE TABLE IF NOT EXISTS meta (
+    clave  TEXT PRIMARY KEY,
+    valor  TEXT
+);
+
 -- Índices para las búsquedas habituales: plantilla de un equipo en una
 -- temporada y todas las temporadas de un jugador.
 CREATE INDEX IF NOT EXISTS ix_estadisticas_temporada_equipo ON estadisticas (temporada, equipo);

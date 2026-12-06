@@ -6,8 +6,9 @@ Toda la lógica de cálculo, sin interfaz. La GUI solo llama a estas funciones.
 Se mantienen tus fórmulas:
   * MS = FDS/4*2 + 70, con FDS = WS/82*100 + PER (se calcula en limpiar_datos.py)
   * Modo Clásico y Moderno con las mismas listas de estadísticas
-  * Similitud = coseno entre los vectores estandarizados (z-score) respecto a
-    los jugadores de la temporada de comparación (lo que hacía StandardScaler)
+  * Similitud = coseno entre los vectores estandarizados (z-score). Cada
+    jugador se estandariza respecto a SU temporada: el histórico con la suya
+    y los candidatos con la actual (lo que hacía StandardScaler)
 
 Correcciones respecto a la versión anterior:
   * Solo se usan las estadísticas que el jugador histórico TIENE (en 1958 no
@@ -72,6 +73,49 @@ def cargar(con):
     """DataFrame con todas las temporadas de jugador (vista v_estadisticas)."""
     df = nba_db.leer(con)
     df["Pos"] = df["Pos"].fillna("").astype(str)
+    return estimar_ms(df)
+
+
+# ---------------------------------------------------------------------------
+# MS estimado (antes de 1951-52 no se apuntaban los minutos: no hay PER)
+# ---------------------------------------------------------------------------
+# Lo que sí existe en esas temporadas y sirve para predecir el PER
+_VARS_PER = ["PTS", "AST", "PF", "FG%", "FT%", "TSP", "FTr", "WS_G", "OWS_G", "DWS_G"]
+TEMPORADAS_AJUSTE = ("1951-52", "1960-61")   # primeras temporadas con PER real
+MIN_G_ESTIMAR = 10
+
+
+def _variables_per(d):
+    X = d[["PTS", "AST", "PF", "FG%", "FT%", "TSP", "FTr"]].astype(float).copy()
+    g = d["G"].astype(float).where(d["G"] > 0)
+    X["WS_G"], X["OWS_G"], X["DWS_G"] = d["WS"] / g, d["OWS"] / g, d["DWS"] / g
+    # Respecto a su temporada, igual que el PER (que siempre tiene media 15)
+    X = X.groupby(d["Season"]).transform(lambda s: (s - s.mean()) / (s.std(ddof=0) or 1))
+    return np.c_[np.ones(len(X)), X[_VARS_PER].fillna(0).values]
+
+
+def estimar_ms(df):
+    """Rellena MS, FDS y MG de los jugadores sin PER (antes de 1951-52) con un
+    PER estimado. El modelo se ajusta con 1951-52 a 1960-61, que tienen PER
+    real: en prueba se equivoca ±1,3 de PER (±0,6 de MS).
+    La columna MS_est indica qué MS son estimados. El PER estimado NO se usa
+    en las comparaciones (siguen solo con datos reales)."""
+    df["MS_est"] = False
+    # Solo con 10 partidos o más (como los del ajuste): con menos, sale ruido
+    sin_per = df["PER"].isna() & df["WS"].notna() & (df["G"] >= MIN_G_ESTIMAR)
+    a, b = TEMPORADAS_AJUSTE
+    ajuste = df[(df["Season"] >= a) & (df["Season"] <= b) & df["PER"].notna() & (df["G"] >= 10)]
+    if not sin_per.any() or len(ajuste) < 50:
+        return df
+    coef = np.linalg.lstsq(_variables_per(ajuste), ajuste["PER"].astype(float).values, rcond=None)[0]
+    # Las variables se estandarizan con TODA la temporada (como al ajustar)
+    temporadas = df[df["Season"].isin(df.loc[sin_per, "Season"].unique())]
+    per = pd.Series(_variables_per(temporadas) @ coef, index=temporadas.index)[sin_per[temporadas.index]]
+    i = per.index
+    df.loc[i, "FDS"] = df.loc[i, "WS"] / 82 * 100 + per
+    df.loc[i, "MS"] = df.loc[i, "FDS"] / 4 * 2 + 70
+    df.loc[i, "MG"] = (df.loc[i, "WS"] / df.loc[i, "G"] * 100 + per) / 4 * 2 + 70
+    df.loc[i, "MS_est"] = True
     return df
 
 
@@ -113,10 +157,29 @@ def jugadores_temporada(df, season):
     return s[(s["Tm"] == "TOT") | (~s["Name"].isin(con_tot))]
 
 
+def min_partidos(temporada, min_g=MIN_G):
+    """Partidos mínimos exigidos en una temporada. Si la temporada es corta o
+    está a medias (p. ej. en diciembre nadie tiene 40 partidos), se exige la
+    misma proporción: 40 de 82 -> 12 si el que más ha jugado lleva 25."""
+    maximo = temporada["G"].max()
+    if pd.isna(maximo) or maximo >= 82:
+        return min_g
+    return max(1, int(round(maximo * min_g / 82)))
+
+
+def referencia_temporada(df, season, min_g=MIN_G, min_mp=MIN_MP):
+    """Jugadores 'normales' de una temporada (con minutos de verdad), que sirven
+    de referencia para la media y la desviación de los z-scores. En las
+    temporadas sin minutos registrados (antes de 1951-52) se usan todos."""
+    s = jugadores_temporada(df, season)
+    ref = s[(s["G"] >= min_partidos(s, min_g)) & (s["MP"] >= min_mp)]
+    return ref if len(ref) >= 10 else s
+
+
 def equipos_jugador_actual(df, nombre, season):
     """Para un traspasado (TOT) devuelve 'ATL/SAC', si no el propio equipo."""
     s = df[(df["Season"] == season) & (df["Name"] == nombre) & (df["Tm"] != "TOT")]
-    return "/".join(s["Tm"].tolist())
+    return "/".join(s["Tm"].tolist()) or "Varios"
 
 
 # ---------------------------------------------------------------------------
@@ -139,25 +202,39 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
     if len(usadas) < MIN_STATS:
         raise ValueError("No hay suficientes estadísticas de este jugador para compararlo.")
 
+    # El propio jugador también es candidato: si se compara una temporada
+    # consigo misma, cada jugador debe salir como su propio equivalente (100 %).
     cand = jugadores_temporada(df, season_actual)
-    cand = cand[(cand["G"] >= min_g) & (cand["MP"] >= min_mp) & (cand["Id"] != player_id)]
+    min_g_actual = min_partidos(cand, min_g)
+    cand = cand[(cand["G"] >= min_g_actual) & (cand["MP"].fillna(min_mp) >= min_mp)]
     validas = posiciones_comparables(jugador["Pos"])
     if filtrar_posicion and str(jugador["Pos"]).strip():
         cand = cand[cand["Pos"].map(lambda p: pos_coincide(p, validas))]
     if cand.empty:
         raise ValueError(f"No hay jugadores en {season_actual} con esos filtros.")
 
+    # Candidatos: z-score respecto a TODA la liga de la temporada actual (no
+    # solo a los de su posición), igual que el histórico con la suya. Así las
+    # dos escalas son la misma y un jugador comparado consigo mismo da 100 %.
+    ref_act = referencia_temporada(df, season_actual, min_g, min_mp)[usadas].astype(float)
+    media = ref_act.mean().values
+    desv = ref_act.std(ddof=0).replace(0, 1).fillna(1).values    # igual que StandardScaler
     X = cand[usadas].astype(float)
-    X = X.fillna(X.mean())                       # huecos -> media de ESA temporada
-    media = X.mean().values
-    desv = X.std(ddof=0).replace(0, 1).values    # igual que StandardScaler
-    Z = (X.values - media) / desv
-    z_hist = (jugador[usadas].astype(float).values - media) / desv
+    X = X.fillna(pd.Series(media, index=usadas))   # huecos -> media de ESA temporada
+    Z = np.nan_to_num((X.values - media) / desv)
+
+    # Jugador histórico: z-score respecto a SU temporada (un 0,457 en tiro en
+    # 1961-62 se compara con lo normal en 1961-62, no con lo de hoy)
+    ref = referencia_temporada(df, jugador["Season"], min_g, min_mp)[usadas].astype(float)
+    media_h = ref.mean().values
+    desv_h = ref.std(ddof=0).replace(0, 1).fillna(1).values
+    media_h = np.where(np.isnan(media_h), media, media_h)
+    z_hist = np.nan_to_num((jugador[usadas].astype(float).values - media_h) / desv_h)
 
     normas = np.linalg.norm(Z, axis=1) * np.linalg.norm(z_hist)
     sim = np.where(normas > 0, Z @ z_hist / np.where(normas > 0, normas, 1), 0)
 
-    res = cand[["Id", "Name", "Season", "Tm", "Pos", "G", "MP", "MS"]].copy()
+    res = cand[["Id", "Name", "Season", "Tm", "Pos", "G", "MP", "MS", "MS_est"]].copy()
     res["Similitud"] = 100 * sim
 
     # "Por qué se parece": las 3 estadísticas más cercanas en z-score
@@ -168,7 +245,7 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
     res["Equipo"] = [equipos_jugador_actual(df, n, season_actual) if t == "TOT" else t
                      for n, t in zip(res["Name"], res["Tm"])]
     info = {"modo": modo, "stats_usadas": usadas, "posiciones": sorted(validas),
-            "jugador": jugador}
+            "jugador": jugador, "min_g": min_g_actual, "min_mp": min_mp}
     return res, info
 
 
@@ -180,7 +257,9 @@ def calcular_rol(df, player_id, n=2):
     if filas.empty:
         raise ValueError(f"No se encontró el jugador: {player_id}")
     jugador = filas.iloc[0]
-    temporada = df[(df["Season"] == jugador["Season"]) & (df["G"] >= 10)]
+    # Cada jugador una sola vez (los traspasados con su fila TOT)
+    temporada = jugadores_temporada(df, jugador["Season"])
+    temporada = temporada[temporada["G"] >= 10]
     if player_id not in set(temporada["Id"]):
         temporada = pd.concat([temporada, filas])
 
@@ -231,7 +310,8 @@ def equipo_a_actual(df, team, season, season_actual, por_jugador=3, min_g_hist=1
     filas = []
     for _, j in plantilla(df, team, season).iterrows():
         fila = {"Id": j["Id"], "Jugador": j["Name"], "Pos": j["Pos"], "G": j["G"],
-                "MP": j["MP"], "MS": j["MS"], "HOF": bool(j.get("HOF", False)),
+                "MP": j["MP"], "MS": j["MS"], "MS_est": bool(j.get("MS_est", False)),
+                "HOF": bool(j.get("HOF", False)),
                 "Equivalente": "", "Equipo actual": "", "Similitud": np.nan,
                 "Alternativas": "", "Nota": ""}
         if j["G"] < min_g_hist:
@@ -244,7 +324,7 @@ def equipo_a_actual(df, team, season, season_actual, por_jugador=3, min_g_hist=1
                 usados.add(mejor["Id"])
                 fila.update({"Equivalente": mejor["Name"], "Equipo actual": mejor["Equipo"],
                              "Similitud": mejor["Similitud"]})
-                fila["Alternativas"] = ", ".join(libres["Name"].iloc[1:por_jugador])
+                fila["Alternativas"] = ", ".join(libres["Name"].iloc[1:por_jugador + 1])
         except ValueError as e:
             fila["Nota"] = str(e)
         if j["G"] < 10 and not fila["Nota"]:

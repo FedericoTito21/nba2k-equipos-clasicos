@@ -1,5 +1,6 @@
 # Datos: se generan con actualizar_datos.py (vienen de Basketball-Reference)
 nba.db
+nba.db.bak*
 *.csv.gz
 *.xlsx
 

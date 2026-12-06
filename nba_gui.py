@@ -10,13 +10,22 @@ recrearlo en NBA 2K.
 Pestaña "Jugador": la comparación de siempre, jugador a jugador, más el rol.
 
 Pestaña "Consultas": rankings y curiosidades sacados con SQL de nba.db.
+
+Al abrirse, si hace más de 12 horas de la última vez, descarga en segundo
+plano de Basketball-Reference las dos últimas temporadas y las que falten o
+estén incompletas (botón "Actualizar datos" para hacerlo a mano). No hace
+falta recompilar el .exe para esto.
 """
 import csv
+import datetime
+import queue
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 
 import pandas as pd
 
+import actualizar_datos
 import nba_core as core
 import nba_db
 
@@ -34,6 +43,7 @@ ACENTO_2 = "#3b82f6"
 OK = "#22c55e"
 AVISO = "#f59e0b"
 FUENTE = "Segoe UI"
+HORAS_ENTRE_ACTUALIZACIONES = 12
 
 
 # ---------------------------------------------------------------------------
@@ -113,6 +123,12 @@ def fmt(x, dec=0, sufijo=""):
     return f"{x:.{dec}f}{sufijo}"
 
 
+def fmt_ms(fila, dec=1):
+    """MS con «≈» delante si es estimado (antes de 1951-52 no hay PER)."""
+    texto = fmt(fila["MS"], dec)
+    return "≈" + texto if fila.get("MS_est", False) and texto != "—" else texto
+
+
 # ---------------------------------------------------------------------------
 # Aplicación
 # ---------------------------------------------------------------------------
@@ -139,6 +155,9 @@ class App:
         self.cb_actual = ttk.Combobox(der, values=self.temporadas[::-1], width=10, state="readonly")
         self.cb_actual.set(self.temporadas[-1])
         self.cb_actual.pack(side="left")
+        self.btn_actualizar = ttk.Button(der, text="⟳ Actualizar datos",
+                                         command=lambda: self.iniciar_actualizacion(manual=True))
+        self.btn_actualizar.pack(side="left", padx=(10, 0))
 
         ttk.Label(root, style="Info.TLabel",
                   text="Encuentra el equivalente actual de cada jugador histórico para recrear "
@@ -163,6 +182,101 @@ class App:
         ttk.Label(root, textvariable=self.estado, style="Info.TLabel").pack(
             anchor="w", padx=22, pady=(0, 10))
         self.construir_consultas()
+
+        # Actualización de datos en segundo plano
+        self.cola = queue.Queue()
+        self.hilo = None
+        self.manual = False
+        root.after(1500, self.actualizar_auto)
+
+    # ------------------------------------------------------------ Actualización
+    def actualizar_auto(self):
+        """Al abrir: si hace más de 12 h de la última actualización, se busca."""
+        ultima = nba_db.leer_meta(self.con, "ultima_actualizacion")
+        try:
+            if ultima and (datetime.datetime.now() - datetime.datetime.fromisoformat(ultima)
+                           < datetime.timedelta(hours=HORAS_ENTRE_ACTUALIZACIONES)):
+                return
+        except ValueError:
+            pass
+        self.iniciar_actualizacion(manual=False)
+
+    def iniciar_actualizacion(self, manual=True):
+        if self.hilo is not None and self.hilo.is_alive():
+            return
+        self.manual = manual
+        self.btn_actualizar.state(["disabled"])
+        self.estado.set("Buscando datos nuevos en Basketball-Reference…")
+        self.hilo = threading.Thread(target=self._hilo_actualizar, daemon=True)
+        self.hilo.start()
+        self.root.after(300, self._revisar_cola)
+
+    def _hilo_actualizar(self):
+        # Este hilo NO toca la interfaz (Tkinter no lo permite): solo manda
+        # mensajes por la cola, que lee _revisar_cola desde el hilo principal.
+        try:
+            ruta = nba_db.ruta_bd_escribible()
+            hechas, errores = actualizar_datos.actualizar(
+                ruta, aviso=lambda m: self.cola.put(("aviso", m)))
+            self.cola.put(("fin", ruta, hechas, errores))
+        except Exception as e:
+            self.cola.put(("error", str(e)))
+
+    def _revisar_cola(self):
+        try:
+            while True:
+                msg = self.cola.get_nowait()
+                if msg[0] == "aviso":
+                    self.estado.set("Actualizando datos · " + str(msg[1]).strip())
+                elif msg[0] == "fin":
+                    self._terminar_actualizacion(*msg[1:])
+                    return
+                else:
+                    self._avisar_fin(f"No se pudieron actualizar los datos: {msg[1]}", error=True)
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(300, self._revisar_cola)
+
+    def _terminar_actualizacion(self, ruta, hechas, errores):
+        if hechas:
+            try:
+                con = nba_db.conectar(ruta)
+                df = core.cargar(con)
+            except Exception as e:
+                self._avisar_fin(f"Datos descargados, pero no se pudieron cargar: {e}", error=True)
+                return
+            self.con.close()
+            self.con, self.df = con, df
+            self._refrescar_listas()
+            texto = f"Datos actualizados: {', '.join(hechas)}."
+            if errores:
+                texto += f" ({errores} temporada(s) con error.)"
+        elif errores:
+            texto = "No se pudo conectar con Basketball-Reference: se usan los datos guardados."
+        else:
+            texto = "Los datos ya estaban al día."
+        self._avisar_fin(texto, error=bool(errores) and not hechas)
+
+    def _avisar_fin(self, texto, error=False):
+        self.btn_actualizar.state(["!disabled"])
+        self.estado.set(texto)
+        if self.manual:      # al abrir el programa no se molesta con ventanas
+            (messagebox.showwarning if error else messagebox.showinfo)(APP_TITULO, texto)
+
+    def _refrescar_listas(self):
+        """Tras cargar datos nuevos, actualiza las listas de temporadas y jugadores
+        sin perder lo que el usuario tenía elegido."""
+        ultima_antes = self.temporadas[-1]
+        self.temporadas = core.temporadas_disponibles(self.df)
+        for cb in (self.cb_actual, self.cb_cons_temp):
+            elegida = cb.get()
+            cb["values"] = self.temporadas[::-1]
+            if elegida == ultima_antes or elegida not in self.temporadas:
+                cb.set(self.temporadas[-1])
+        self.cb_eq_temp["values"] = self.temporadas
+        self.jugadores = sorted(self.df["Name"].unique())
+        self.cb_jugador["values"] = self.jugadores
 
     # ------------------------------------------------------------------ Equipo
     def construir_equipo(self):
@@ -237,13 +351,16 @@ class App:
                 tags.append("aviso")
             nombre_j = ("★ " if r["HOF"] else "") + r["Jugador"]
             tv.insert("", "end", iid=r["Id"], tags=tags, values=(
-                nombre_j, r["Pos"], fmt(r["G"]), fmt(r["MP"], 1), fmt(r["MS"], 1),
+                nombre_j, r["Pos"], fmt(r["G"]), fmt(r["MP"], 1), fmt_ms(r),
                 r["Equivalente"] or "—", r["Equipo actual"] or "—", fmt(r["Similitud"], 0, " %"),
                 r["Alternativas"], r["Nota"]))
-        ms_medio = res.head(8)["MS"].mean()
+        ms_medio = res.head(8)["MS"].mean() if len(res) else None
+        aprox = "≈" if len(res) and res.head(8)["MS_est"].any() else ""
+        nota = ("  ·  ≈ = MS estimado (antes de 1951-52 no se apuntaban los minutos)"
+                if len(res) and res["MS_est"].any() else "")
         self.lbl_equipo.config(
             text=f"{nombre} {temporada}  ·  {len(res)} jugadores  ·  MS medio de los 8 con más minutos: "
-                 f"{ms_medio:.1f}  ·  comparado con {actual}")
+                 f"{aprox}{fmt(ms_medio, 1)}  ·  comparado con {actual}{nota}")
         self.estado.set(f"{nombre} {temporada} convertido.")
 
     def abrir_jugador_desde_equipo(self, _evt=None):
@@ -269,10 +386,12 @@ class App:
                                             filetypes=[("CSV", "*.csv")])
         if not ruta:
             return
-        cols = ["Jugador", "Pos", "G", "MP", "MS", "Equivalente", "Equipo actual", "Similitud",
-                "Alternativas", "Nota"]
+        cols = ["Jugador", "Pos", "G", "MP", "MS", "MS_est", "Equivalente", "Equipo actual",
+                "Similitud", "Alternativas", "Nota"]
         salida = r[cols].copy()
         salida["MS"] = salida["MS"].round(1)
+        salida["MS_est"] = salida["MS_est"].map({True: "Sí", False: ""})
+        salida = salida.rename(columns={"MS_est": "MS estimado"})
         salida["Similitud"] = salida["Similitud"].round(0)
         salida.to_csv(ruta, index=False, sep=";", encoding="utf-8-sig", decimal=",",
                       quoting=csv.QUOTE_MINIMAL)
@@ -286,7 +405,7 @@ class App:
         lineas = [f"{r['EquipoHist'].iloc[0]} {r['Temporada'].iloc[0]} → NBA 2K "
                   f"(comparado con {r['Comparado'].iloc[0]})"]
         for _, f in r.iterrows():
-            lineas.append(f"{f['Jugador']} ({f['Pos']}) · MS {f['MS']:.0f} → {f['Equivalente'] or '—'}")
+            lineas.append(f"{f['Jugador']} ({f['Pos']}) · MS {fmt_ms(f, 0)} → {f['Equivalente'] or '—'}")
         self.root.clipboard_clear()
         self.root.clipboard_append("\n".join(lineas))
         self.estado.set("Plantilla copiada al portapapeles.")
@@ -384,16 +503,17 @@ class App:
         roles, _ = core.calcular_rol(self.df, pid)
         rol_txt = f"  ·  Rol: {' / '.join(roles)}" if roles else ""
         self.lbl_ms.config(text=f"{j['Name']} ({j['Season']}, {j['Tm']}, {j['Pos'] or '?'})  ·  "
-                                f"MS {fmt(j['MS'], 1)}{rol_txt}")
+                                f"MS {fmt_ms(j)}{' (estimado)' if j.get('MS_est', False) else ''}"
+                                f"{rol_txt}")
         self.lbl_info.config(text=f"Modo {info['modo']} contra {actual}  ·  posiciones: "
-                                  f"{', '.join(info['posiciones'])}  ·  PJ ≥ {core.MIN_G}, "
-                                  f"MIN ≥ {core.MIN_MP}  ·  estadísticas usadas ({len(info['stats_usadas'])}): "
+                                  f"{', '.join(info['posiciones'])}  ·  PJ ≥ {info['min_g']}, "
+                                  f"MIN ≥ {info['min_mp']}  ·  estadísticas usadas ({len(info['stats_usadas'])}): "
                                   f"{', '.join(info['stats_usadas'])}")
         tv = self.tv_jug
         tv.delete(*tv.get_children())
         for i, r in res.iterrows():
             tv.insert("", "end", tags=["par"] if i % 2 else [], values=(
-                i + 1, r["Name"], r["Equipo"], r["Pos"], fmt(r["G"]), fmt(r["MS"], 1),
+                i + 1, r["Name"], r["Equipo"], r["Pos"], fmt(r["G"]), fmt_ms(r),
                 fmt(r["Similitud"], 0, " %"), r["Parecido en"]))
         self.dibujar(res)
         self.estado.set(f"Comparación de {j['Name']} lista.")

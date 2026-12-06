@@ -7,7 +7,7 @@ Trabaja sobre una **base de datos SQLite** con más de 22.000 temporadas de juga
 ## ⬇️ Descargar (Windows)
 
 1. Descarga **[NBA2K-Equipos-Clasicos.exe](https://github.com/FedericoTito21/nba2k-equipos-clasicos/releases/latest/download/NBA2K-Equipos-Clasicos.exe)**, que también está en [Releases](https://github.com/FedericoTito21/nba2k-equipos-clasicos/releases/latest).
-2. Ábrelo y listo. No hay que instalar nada ni tener Python: los datos van dentro del propio programa.
+2. Ábrelo y listo. No hay que instalar nada ni tener Python: los datos van dentro del propio programa y se actualizan solos.
 
 > Si Windows muestra «Windows protegió su PC», pulsa **Más información → Ejecutar de todas formas**. Sale porque el programa no está firmado digitalmente.
 
@@ -15,6 +15,7 @@ Trabaja sobre una **base de datos SQLite** con más de 22.000 temporadas de juga
 
 - **Equipo histórico**: eliges una temporada y un equipo, y para cada jugador te da su valoración (MS), su equivalente actual, alternativas y el porcentaje de parecido. No repite equivalentes dentro de un mismo equipo. Se puede exportar a CSV.
 - **Jugador**: compara un jugador concreto con los de la temporada que elijas, te dice en qué estadísticas se parece más y calcula su rol (tirador, anotador, defensor…).
+- **Datos siempre al día**: al abrirse (como mucho una vez cada 12 horas) descarga en segundo plano de Basketball-Reference la temporada en curso, la anterior y las que falten o estén incompletas. También hay un botón «Actualizar datos». No hace falta recompilar: el `.exe` guarda la copia actualizada en `%LOCALAPPDATA%\NBA2K Equipos Clasicos`.
 - **Consultas**: rankings sacados con SQL (mejores temporadas de la historia, plantillas con más Hall of Fame, evolución del triple…), mostrando al lado el SQL que se ejecuta.
 
 ## Base de datos
@@ -35,8 +36,8 @@ estadisticas (id PK, jugador_id FK, temporada FK, equipo FK, g, pts, trb, ast, p
 ## Cómo compara a los jugadores
 
 1. Elige las estadísticas según la era: **Clásico** (antes de 1980-81: FG%, TS%, WS, PER…) o **Moderno** (24 estadísticas avanzadas). Solo usa las que el jugador histórico tiene de verdad, porque en 1958 no se contaban ni robos ni tapones.
-2. Filtra los candidatos de la temporada actual por posición (y las contiguas), partidos y minutos.
-3. Estandariza cada estadística con **z-score** respecto a esa temporada, para que un 0,500 en tiro de 1958 se compare con lo normal en 1958 y no con lo de hoy.
+2. Filtra los candidatos de la temporada actual por posición (y las contiguas), partidos y minutos. Si la temporada está a medias, los partidos mínimos se ajustan en proporción (40 de 82).
+3. Estandariza cada estadística con **z-score** respecto a la temporada de cada jugador: el histórico con la suya y los candidatos con la actual. Así un 0,500 en tiro de 1958 se compara con lo normal en 1958 y no con lo de hoy.
 4. Ordena por **similitud del coseno** entre los vectores, calculada con NumPy.
 
 ## Tecnologías
@@ -65,6 +66,7 @@ python actualizar_datos.py      # crea nba.db y descarga todas las temporadas (~
 python nba_gui.py
 ```
 
+- Sin argumentos rellena las temporadas que falten y refresca siempre las dos últimas (la que está en curso cambia cada día). La marca de Hall of Fame se saca del `*` de Basketball-Reference.
 - Para actualizar solo una temporada: `python actualizar_datos.py 2026` (2026 = 2025-26).
 - Para crear el `.exe`, que lleva los datos dentro y no necesita Python: `compilar.bat`.
 
@@ -74,6 +76,8 @@ python nba_gui.py
 - FDS = WS / 82 × 100 + PER
 - **MS = FDS / 4 × 2 + 70** (valoración general)
 - MG = ((WS / G × 100 + PER) / 4 × 2) + 70
+
+**Antes de 1951-52** no se apuntaban los minutos jugados, así que no hay PER y el MS no se puede calcular tal cual. Para esas temporadas se usa un **PER estimado** con lo que sí existe (puntos, asistencias, faltas, FG%, TS%, tiros libres y Win Shares por partido, todo relativo a su temporada). El modelo se ajusta con 1951-52 a 1960-61, que tienen PER real: se equivoca de media ±1,3 de PER (±0,6 de MS). Esos MS salen con «≈» delante, solo se calculan con 10 partidos o más y el PER estimado no se usa para comparar jugadores.
 
 ## Autor
 
