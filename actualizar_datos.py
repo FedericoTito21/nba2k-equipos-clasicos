@@ -32,6 +32,7 @@ import lxml.html
 import pandas as pd
 
 import nba_db
+from idioma import tr
 
 
 def _print(msg):
@@ -80,7 +81,7 @@ def descargar_tabla(anio_fin, tipo, aviso=_print, intentos=3):
                 pausa = min(int(e.headers.get("Retry-After", 60)), 600)
             except (TypeError, ValueError):
                 pausa = 60
-            aviso(f"Basketball-Reference pide esperar (429). Pausa de {pausa} s…")
+            aviso(tr("Basketball-Reference pide esperar (429). Pausa de {s} s…").format(s=pausa))
             time.sleep(pausa)
             return descargar_tabla(anio_fin, tipo, aviso, intentos - 1)
         raise
@@ -131,15 +132,15 @@ def salon_de_la_fama():
 
 
 def temporada(anio_fin, aviso=_print):
-    aviso(f"Descargando {etiqueta(anio_fin)}…")
+    aviso(tr("Descargando {temporada}…").format(temporada=etiqueta(anio_fin)))
     pg = descargar_tabla(anio_fin, "per_game", aviso)
     if pg is None:
-        aviso(f"{etiqueta(anio_fin)} no existe en Basketball-Reference (todavía).")
+        aviso(tr("{temporada} no existe en Basketball-Reference (todavía).").format(temporada=etiqueta(anio_fin)))
         return None
     tot = descargar_tabla(anio_fin, "totals", aviso)
     adv = descargar_tabla(anio_fin, "advanced", aviso)
     if tot is None or adv is None:
-        raise ValueError("faltan tablas en Basketball-Reference")
+        raise ValueError(tr("faltan tablas en Basketball-Reference"))
 
     clave = ["bref_id", "Tm"]        # el código, no el nombre: hay homónimos
 
@@ -166,7 +167,7 @@ def temporada(anio_fin, aviso=_print):
     df["Lg"] = liga(anio_fin)
     df["Pos"] = df["Pos"].fillna("").astype(str) if "Pos" in df.columns else ""
     df["HOF"] = False                # se marca después, con la lista oficial
-    aviso(f"{etiqueta(anio_fin)}: {len(df)} jugadores")
+    aviso(tr("{temporada}: {n} jugadores").format(temporada=etiqueta(anio_fin), n=len(df)))
     return df
 
 
@@ -195,23 +196,24 @@ def actualizar(ruta=None, anios=None, recientes=False, aviso=_print):
     con = nba_db.conectar(ruta, crear=True)
     try:
         anios = anios or anios_pendientes(con, recientes)
-        aviso("Temporadas a descargar: " + (", ".join(etiqueta(a) for a in anios) or "ninguna"))
+        aviso(tr("Temporadas a descargar: {lista}").format(
+            lista=", ".join(etiqueta(a) for a in anios) or tr("ninguna")))
 
         hechas, errores = [], 0
         for a in anios:
             try:
                 t = temporada(a, aviso)
             except urllib.error.HTTPError as e:      # la web responde, pero con error
-                aviso(f"Basketball-Reference devuelve error {e.code}"
-                      + (" (demasiadas peticiones: prueba más tarde)." if e.code == 429 else "."))
+                aviso(tr("Basketball-Reference devuelve error {codigo}").format(codigo=e.code)
+                      + (tr(" (demasiadas peticiones: prueba más tarde).") if e.code == 429 else "."))
                 errores += 1
                 break
             except urllib.error.URLError as e:       # sin Internet
-                aviso(f"Sin conexión con Basketball-Reference ({getattr(e, 'reason', e)}).")
+                aviso(tr("Sin conexión con Basketball-Reference ({motivo}).").format(motivo=getattr(e, "reason", e)))
                 errores += 1
                 break
             except Exception as e:                   # una temporada fallida no para el resto
-                aviso(f"ERROR en {etiqueta(a)}: {e}")
+                aviso(tr("ERROR en {temporada}: {error}").format(temporada=etiqueta(a), error=e))
                 errores += 1
                 continue
             if t is not None and len(t):
@@ -227,9 +229,9 @@ def actualizar(ruta=None, anios=None, recientes=False, aviso=_print):
             # Hall of Fame: una página más, con la lista oficial
             try:
                 total = nba_db.marcar_hof(con, salon_de_la_fama())
-                aviso(f"Hall of Fame: {total} jugadores marcados.")
+                aviso(tr("Hall of Fame: {n} jugadores marcados.").format(n=total))
             except Exception as e:
-                aviso(f"No se pudo leer el Hall of Fame: {e}")
+                aviso(tr("No se pudo leer el Hall of Fame: {error}").format(error=e))
                 errores += 1
         if not errores:
             nba_db.guardar_meta(con, "ultima_actualizacion",

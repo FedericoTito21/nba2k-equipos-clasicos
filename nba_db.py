@@ -20,6 +20,8 @@ import time
 
 import pandas as pd
 
+from idioma import tr
+
 ARCHIVO_BD = "nba.db"
 ARCHIVO_ESQUEMA = "schema.sql"
 NOMBRE_APP = "NBA2K Equipos Clasicos"   # carpeta de datos del usuario
@@ -170,8 +172,8 @@ def conectar(ruta=None, crear=False):
     """Abre nba.db. Con crear=True crea el archivo y las tablas si no existen."""
     ruta = ruta or ruta_bd()
     if not crear and not os.path.exists(ruta):
-        raise FileNotFoundError(f"No existe la base de datos {ruta}. "
-                                "Créala con actualizar_datos.py o nba_db.py.")
+        raise FileNotFoundError(tr("No existe la base de datos {ruta}. "
+                                   "Créala con actualizar_datos.py o nba_db.py.").format(ruta=ruta))
     con = sqlite3.connect(ruta, timeout=15)
     con.execute("PRAGMA foreign_keys = ON")
     if crear and not _esquema_actual(con) and con.execute(
@@ -405,9 +407,91 @@ LIMIT 25;""",
 }
 
 
+# Las mismas consultas en inglés (comentarios y nombres de columna)
+CONSULTAS_EN = {
+    "Mejores jugadores de la temporada": """
+-- Top 25 by MS in the chosen season (at least 40 games, or the same
+-- proportion if the season is in progress: 40 of 82).
+-- If a player was traded, only his total row (TOT) counts.
+SELECT "Name" AS Player, "Tm" AS Team, "Pos", "G" AS GP,
+       ROUND("PTS", 1) AS PTS, ROUND("TRB", 1) AS REB, ROUND("AST", 1) AS AST,
+       ROUND("MS", 1) AS MS
+FROM v_estadisticas v
+WHERE "Season" = :temporada
+  AND "G" >= MIN(40, (SELECT MAX(g) FROM estadisticas WHERE temporada = :temporada) * 40 / 82)
+  AND ("Tm" = 'TOT' OR NOT EXISTS (
+        SELECT 1 FROM v_estadisticas t
+        WHERE t."Name" = v."Name" AND t."Season" = v."Season" AND t."Tm" = 'TOT'))
+ORDER BY "MS" DESC
+LIMIT 25;""",
+
+    "Mejores temporadas de la historia": """
+-- Each player's best season (ROW_NUMBER window function)
+-- and, of those, the 25 with the highest MS.
+WITH ranking AS (
+    SELECT "Name", "Season", "Tm", "MS",
+           ROW_NUMBER() OVER (PARTITION BY "Name" ORDER BY "MS" DESC) AS n
+    FROM v_estadisticas
+    WHERE "G" >= 40 AND "MS" IS NOT NULL
+)
+SELECT "Name" AS Player, "Season" AS Season, "Tm" AS Team, ROUND("MS", 1) AS MS
+FROM ranking
+WHERE n = 1
+ORDER BY "MS" DESC
+LIMIT 25;""",
+
+    "Plantillas con más Hall of Fame": """
+-- Teams with the most Hall of Fame players in a single season.
+SELECT e.temporada AS Season, q.nombre AS Team,
+       SUM(j.hof) AS HOF, COUNT(*) AS Players
+FROM estadisticas e
+JOIN jugadores j ON j.id = e.jugador_id
+JOIN equipos   q ON q.codigo = e.equipo
+WHERE e.equipo <> 'TOT'
+GROUP BY e.temporada, e.equipo
+HAVING SUM(j.hof) >= 4
+ORDER BY HOF DESC, Season
+LIMIT 25;""",
+
+    "Evolución de la liga": """
+-- How the game has changed season by season: points per 36 minutes
+-- and share of shots that are threes (empty before 1979-80).
+SELECT e.temporada AS Season,
+       COUNT(DISTINCT e.equipo) AS Teams,
+       COUNT(DISTINCT e.jugador_id) AS Players,
+       ROUND(SUM(CASE WHEN e.mp_tot IS NOT NULL THEN e.pts_tot END) * 36.0
+             / SUM(e.mp_tot), 1) AS "PTS per 36 min",
+       ROUND(100.0 * SUM(e.fg3a_tot) / SUM(e.fga_tot), 1) AS "% of shots from 3"
+FROM estadisticas e
+WHERE e.equipo <> 'TOT' AND e.liga = 'NBA'
+GROUP BY e.temporada
+ORDER BY e.temporada DESC;""",
+
+    "Jugadores con más temporadas": """
+-- The longest careers (distinct seasons played).
+SELECT j.nombre AS Player,
+       COUNT(DISTINCT e.temporada) AS Seasons,
+       MIN(e.temporada) AS First, MAX(e.temporada) AS Last,
+       CASE j.hof WHEN 1 THEN 'Yes' ELSE '' END AS HOF
+FROM jugadores j
+JOIN estadisticas e ON e.jugador_id = j.id
+GROUP BY j.id
+ORDER BY Seasons DESC, Player
+LIMIT 25;""",
+}
+
+
+def sql_consulta(nombre):
+    """SQL de una consulta del programa en el idioma actual."""
+    import idioma
+    if idioma.actual() == "en" and nombre in CONSULTAS_EN:
+        return CONSULTAS_EN[nombre]
+    return CONSULTAS[nombre]
+
+
 def consulta(con, nombre, temporada=None):
     """Ejecuta una de CONSULTAS y devuelve un DataFrame."""
-    return ejecutar_sql(con, CONSULTAS[nombre], temporada)[0]
+    return ejecutar_sql(con, sql_consulta(nombre), temporada)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -430,18 +514,18 @@ def ejecutar_sql(con, sql, temporada=None, max_filas=MAX_FILAS, segundos=SEGUNDO
         try:
             cur = ro.execute(sql, {"temporada": temporada})
             if cur.description is None:
-                raise ValueError("Solo se pueden hacer consultas que devuelvan datos (SELECT o WITH).")
+                raise ValueError(tr("Solo se pueden hacer consultas que devuelvan datos (SELECT o WITH)."))
             filas = cur.fetchmany(max_filas + 1)
         except sqlite3.OperationalError as e:
             texto = str(e)
             if "interrupted" in texto:
-                texto = f"La consulta tardaba más de {segundos} s y se ha parado."
+                texto = tr("La consulta tardaba más de {s} s y se ha parado.").format(s=segundos)
             elif "readonly" in texto or "query_only" in texto or "read-only" in texto:
-                texto = "Las consultas son de solo lectura: no se pueden cambiar ni borrar datos."
+                texto = tr("Las consultas son de solo lectura: no se pueden cambiar ni borrar datos.")
             raise ValueError(texto) from None
         except (sqlite3.Warning, sqlite3.ProgrammingError) as e:
             if "one statement" in str(e):          # varias sentencias separadas por ;
-                raise ValueError("Escribe una sola consulta (sin varias separadas por «;»).") from None
+                raise ValueError(tr("Escribe una sola consulta (sin varias separadas por «;»).")) from None
             raise ValueError(str(e)) from None
         columnas = [d[0] for d in cur.description]
         return pd.DataFrame(filas[:max_filas], columns=columnas), len(filas) > max_filas
@@ -479,7 +563,7 @@ def descripcion_tablas(con):
     for nombre, tipo in con.execute("SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') "
                                     "AND name NOT LIKE 'sqlite_%' ORDER BY type, name"):
         cols = [c[1] for c in con.execute(f'PRAGMA table_info("{nombre}")')]
-        lineas.append(f"{nombre} ({'vista' if tipo == 'view' else 'tabla'}):")
+        lineas.append(f"{nombre} ({tr('vista') if tipo == 'view' else tr('tabla')}):")
         lineas.append("    " + ", ".join(f'"{c}"' if not c.isidentifier() else c for c in cols))
         lineas.append("")
     return "\n".join(lineas)

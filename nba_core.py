@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 import nba_db
+from idioma import tr
 from nba_db import ANIO_MODERNO, ruta_recurso  # noqa: F401  (ruta_recurso la usa la GUI)
 
 # ---------------------------------------------------------------------------
@@ -214,7 +215,7 @@ def referencia_temporada(df, season, min_g=MIN_G, min_mp=MIN_MP):
 def equipos_jugador_actual(df, nombre, season):
     """Para un traspasado (TOT) devuelve 'ATL/SAC', si no el propio equipo."""
     s = df[(df["Season"] == season) & (df["Name"] == nombre) & (df["Tm"] != "TOT")]
-    return "/".join(s["Tm"].tolist()) or "Varios"
+    return "/".join(s["Tm"].tolist()) or tr("Varios")
 
 
 # ---------------------------------------------------------------------------
@@ -224,18 +225,18 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
              min_g=MIN_G, min_mp=MIN_MP, filtrar_posicion=True):
     filas = df[df["Id"] == player_id]
     if filas.empty:
-        raise ValueError(f"No se encontró el jugador: {player_id}")
+        raise ValueError(tr("No se encontró el jugador: {id}").format(id=player_id))
     jugador = filas.iloc[0]
 
     modo = modo or modo_para(jugador["Season"])
     if modo == "Moderno" and (jugador["Anio"] or 0) < ANIO_MODERNO:
-        raise ValueError("El modo Moderno solo está disponible desde 1980-81.")
+        raise ValueError(tr("El modo Moderno solo está disponible desde 1980-81."))
     stats = CLASSIC_STATS if modo == "Clásico" else MODERN_STATS
 
     # Solo las estadísticas que el jugador histórico tiene de verdad
     usadas = [c for c in stats if c in df.columns and pd.notna(jugador[c])]
     if len(usadas) < MIN_STATS:
-        raise ValueError("No hay suficientes estadísticas de este jugador para compararlo.")
+        raise ValueError(tr("No hay suficientes estadísticas de este jugador para compararlo."))
 
     # El propio jugador también es candidato: si se compara una temporada
     # consigo misma, cada jugador debe salir como su propio equivalente (100 %).
@@ -246,7 +247,7 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
     if filtrar_posicion and str(jugador["Pos"]).strip():
         cand = cand[cand["Pos"].map(lambda p: pos_coincide(p, validas))]
     if cand.empty:
-        raise ValueError(f"No hay jugadores en {season_actual} con esos filtros.")
+        raise ValueError(tr("No hay jugadores en {temporada} con esos filtros.").format(temporada=season_actual))
 
     # Candidatos: z-score respecto a TODA la liga de la temporada actual (no
     # solo a los de su posición), igual que el histórico con la suya. Así las
@@ -302,7 +303,7 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
 def calcular_rol(df, player_id, n=2):
     filas = df[df["Id"] == player_id]
     if filas.empty:
-        raise ValueError(f"No se encontró el jugador: {player_id}")
+        raise ValueError(tr("No se encontró el jugador: {id}").format(id=player_id))
     jugador = filas.iloc[0]
     # Cada jugador una sola vez (los traspasados con su fila TOT)
     temporada = jugadores_temporada(df, jugador["Season"])
@@ -362,7 +363,7 @@ def equipo_a_actual(df, team, season, season_actual, por_jugador=3, min_g_hist=1
                 "Equivalente": "", "Equipo actual": "", "Similitud": np.nan,
                 "Alternativas": "", "Nota": ""}
         if j["G"] < min_g_hist:
-            fila["Nota"] = "Muy pocos partidos"
+            fila["Nota"] = tr("Muy pocos partidos")
         try:
             res, _ = comparar(df, j["Id"], season_actual, top=por_jugador + 10)
             libres = res[~res["Id"].isin(usados)]
@@ -375,6 +376,6 @@ def equipo_a_actual(df, team, season, season_actual, por_jugador=3, min_g_hist=1
         except ValueError as e:
             fila["Nota"] = str(e)
         if j["G"] < 10 and not fila["Nota"]:
-            fila["Nota"] = "Pocos partidos"
+            fila["Nota"] = tr("Pocos partidos")
         filas.append(fila)
     return pd.DataFrame(filas)
