@@ -40,6 +40,12 @@ MIN_G = 40                   # filtros de candidatos actuales
 MIN_MP = 12
 MIN_STATS = 4                # mínimo de estadísticas comunes para comparar
 
+# Ajustes de la similitud (se restan al parecido estadístico, en puntos de %)
+PENAL_POSICION = 6           # por cada puesto de diferencia (PG=1 … C=5)
+PENAL_MS = 4                 # por cada desviación típica de diferencia de MS…
+PENAL_MS_MAX = 20            # …con este máximo
+POS_NUM = {"PG": 1, "SG": 2, "SF": 3, "PF": 4, "C": 5, "G": 1.5, "F": 3.5}
+
 ROLES = {
     "Tirador": ["3P%", "3PAr", "eFG%"],
     "Asistente": ["AST%", "OBPM"],
@@ -73,7 +79,36 @@ def cargar(con):
     """DataFrame con todas las temporadas de jugador (vista v_estadisticas)."""
     df = nba_db.leer(con)
     df["Pos"] = df["Pos"].fillna("").astype(str)
-    return estimar_ms(df)
+    df = estimar_ms(df)
+    df["PosNum"] = posicion_numerica(df)
+    return df
+
+
+def _pos_num(pos):
+    partes = [POS_NUM[p.strip()] for p in str(pos).replace(",", "-").split("-") if p.strip() in POS_NUM]
+    return float(np.mean(partes)) if partes else np.nan
+
+
+def posicion_numerica(df):
+    """Posición como número (PG=1 … C=5): media entre la de esa temporada y la
+    de toda su carrera (ponderada por partidos). Basketball-Reference cambia
+    la etiqueta según el año (Kyrie Irving sale de SG en Dallas), pero un base
+    de toda la vida sigue siendo base."""
+    temporada = df["Pos"].map(_pos_num)
+    peso = df["G"].fillna(0).where((df["Tm"] != "TOT") & temporada.notna(), 0)
+    suma = (temporada.fillna(0) * peso).groupby(df["Name"]).transform("sum")
+    partidos = peso.groupby(df["Name"]).transform("sum")
+    carrera = (suma / partidos.where(partidos > 0)).fillna(temporada)
+    return (temporada.fillna(carrera) + carrera) / 2
+
+
+def _z_ms(valores, referencia):
+    """MS en desviaciones típicas respecto a los jugadores de su temporada."""
+    ref = pd.Series(referencia).dropna().astype(float)
+    v = np.asarray(valores, dtype=float)
+    if len(ref) < 2 or not ref.std(ddof=0):
+        return np.full(v.shape, np.nan)
+    return (v - ref.mean()) / ref.std(ddof=0)
 
 
 # ---------------------------------------------------------------------------
@@ -216,7 +251,8 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
     # Candidatos: z-score respecto a TODA la liga de la temporada actual (no
     # solo a los de su posición), igual que el histórico con la suya. Así las
     # dos escalas son la misma y un jugador comparado consigo mismo da 100 %.
-    ref_act = referencia_temporada(df, season_actual, min_g, min_mp)[usadas].astype(float)
+    ref_actual = referencia_temporada(df, season_actual, min_g, min_mp)
+    ref_act = ref_actual[usadas].astype(float)
     media = ref_act.mean().values
     desv = ref_act.std(ddof=0).replace(0, 1).fillna(1).values    # igual que StandardScaler
     X = cand[usadas].astype(float)
@@ -225,7 +261,8 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
 
     # Jugador histórico: z-score respecto a SU temporada (un 0,457 en tiro en
     # 1961-62 se compara con lo normal en 1961-62, no con lo de hoy)
-    ref = referencia_temporada(df, jugador["Season"], min_g, min_mp)[usadas].astype(float)
+    ref_hist = referencia_temporada(df, jugador["Season"], min_g, min_mp)
+    ref = ref_hist[usadas].astype(float)
     media_h = ref.mean().values
     desv_h = ref.std(ddof=0).replace(0, 1).fillna(1).values
     media_h = np.where(np.isnan(media_h), media, media_h)
@@ -235,7 +272,17 @@ def comparar(df, player_id, season_actual, modo=None, top=10,
     sim = np.where(normas > 0, Z @ z_hist / np.where(normas > 0, normas, 1), 0)
 
     res = cand[["Id", "Name", "Season", "Tm", "Pos", "G", "MP", "MS", "MS_est"]].copy()
-    res["Similitud"] = 100 * sim
+    res["Estilo"] = 100 * sim                     # parecido solo con las estadísticas
+
+    # Ajustes: posición y nivel. El nivel es el MS dentro de su temporada (un
+    # 93 de 1987 y un 93 de hoy son igual de buenos; y en una temporada a medias
+    # todos los MS salen más bajos porque aún no han sumado Win Shares).
+    pen_pos = PENAL_POSICION * np.abs(cand["PosNum"].values - jugador["PosNum"])
+    z_h = _z_ms([jugador["MS"]], ref_hist["MS"])[0]
+    pen_ms = np.minimum(PENAL_MS * np.abs(_z_ms(cand["MS"].values, ref_actual["MS"]) - z_h), PENAL_MS_MAX)
+    res["Pen. posición"] = np.nan_to_num(pen_pos)
+    res["Pen. MS"] = np.nan_to_num(pen_ms)
+    res["Similitud"] = np.clip(res["Estilo"] - res["Pen. posición"] - res["Pen. MS"], 0, 100)
 
     # "Por qué se parece": las 3 estadísticas más cercanas en z-score
     dif = np.abs(Z - z_hist)

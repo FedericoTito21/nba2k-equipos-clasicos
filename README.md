@@ -38,7 +38,12 @@ estadisticas (id PK, jugador_id FK, temporada FK, equipo FK, g, pts, trb, ast, p
 1. Elige las estadísticas según la era: **Clásico** (antes de 1980-81: FG%, TS%, WS, PER…) o **Moderno** (24 estadísticas avanzadas). Solo usa las que el jugador histórico tiene de verdad, porque en 1958 no se contaban ni robos ni tapones.
 2. Filtra los candidatos de la temporada actual por posición (y las contiguas), partidos y minutos. Si la temporada está a medias, los partidos mínimos se ajustan en proporción (40 de 82).
 3. Estandariza cada estadística con **z-score** respecto a la temporada de cada jugador: el histórico con la suya y los candidatos con la actual. Así un 0,500 en tiro de 1958 se compara con lo normal en 1958 y no con lo de hoy.
-4. Ordena por **similitud del coseno** entre los vectores, calculada con NumPy.
+4. Calcula el parecido de estilo con la **similitud del coseno** entre los vectores (NumPy).
+5. Le resta dos ajustes, para que no salgan parecidos jugadores de posición o nivel muy distintos:
+   - **Posición**: −6 por cada puesto de diferencia (PG=1 … C=5). La posición es la media entre la de esa temporada y la de toda su carrera, porque Basketball-Reference cambia la etiqueta según el año (Kyrie Irving sale de SG en Dallas).
+   - **Nivel**: −4 por cada desviación típica de diferencia de MS dentro de su temporada, con un máximo de −20 (un 93 contra un 73 resta 20; un 93 contra un 88, unos 6). Se mide dentro de cada temporada para que una temporada a medias, con los MS aún bajos, no salga perjudicada.
+
+   La pestaña «Jugador» muestra el estilo, lo que resta cada ajuste y la similitud final.
 
 ## Tecnologías
 

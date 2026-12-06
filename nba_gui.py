@@ -123,6 +123,13 @@ def fmt(x, dec=0, sufijo=""):
     return f"{x:.{dec}f}{sufijo}"
 
 
+def ajuste(fila):
+    """Lo que restan la posición y el nivel: «−6 pos · −2 MS»."""
+    partes = [f"−{fila[c]:.0f} {t}" for c, t in (("Pen. posición", "pos"), ("Pen. MS", "MS"))
+              if fila[c] >= 0.5]
+    return " · ".join(partes)
+
+
 def fmt_ms(fila, dec=1):
     """MS con «≈» delante si es estimado (antes de 1951-52 no hay PER)."""
     texto = fmt(fila["MS"], dec)
@@ -451,13 +458,14 @@ class App:
 
         cuerpo = ttk.Frame(t)
         cuerpo.pack(fill="both", expand=True)
-        cols = ("#", "Jugador", "Equipo", "Pos", "PJ", "MS", "Similitud", "Parecido en")
-        anchos = (35, 180, 90, 50, 45, 55, 80, 200)
+        cols = ("#", "Jugador", "Equipo", "Pos", "PJ", "MS", "Similitud", "Estilo", "Ajuste", "Parecido en")
+        anchos = (30, 150, 60, 45, 40, 55, 70, 55, 115, 150)
+        # El gráfico se coloca primero para que conserve su ancho; la tabla
+        # ocupa el resto (si no, las columnas de la tabla lo aplastan)
+        self.grafico = tk.Canvas(cuerpo, width=300, bg=PANEL, highlightthickness=0)
+        self.grafico.pack(side="right", fill="y", padx=(10, 0))
         marco, self.tv_jug = tabla(cuerpo, cols, anchos, alto=10)
         marco.pack(side="left", fill="both", expand=True)
-
-        self.grafico = tk.Canvas(cuerpo, width=340, bg=PANEL, highlightthickness=0)
-        self.grafico.pack(side="right", fill="y", padx=(10, 0))
 
     def filtrar_jugadores(self, evt):
         if evt.keysym in ("Up", "Down", "Return", "Escape"):
@@ -506,7 +514,9 @@ class App:
                                 f"MS {fmt_ms(j)}{' (estimado)' if j.get('MS_est', False) else ''}"
                                 f"{rol_txt}")
         self.lbl_info.config(text=f"Modo {info['modo']} contra {actual}  ·  posiciones: "
-                                  f"{', '.join(info['posiciones'])}  ·  PJ ≥ {info['min_g']}, "
+                                  f"{', '.join(info['posiciones'])}  ·  Similitud = parecido de estilo "
+                                  f"menos posición (−{core.PENAL_POSICION} por puesto) y nivel de MS "
+                                  f"(hasta −{core.PENAL_MS_MAX})  ·  PJ ≥ {info['min_g']}, "
                                   f"MIN ≥ {info['min_mp']}  ·  estadísticas usadas ({len(info['stats_usadas'])}): "
                                   f"{', '.join(info['stats_usadas'])}")
         tv = self.tv_jug
@@ -514,7 +524,7 @@ class App:
         for i, r in res.iterrows():
             tv.insert("", "end", tags=["par"] if i % 2 else [], values=(
                 i + 1, r["Name"], r["Equipo"], r["Pos"], fmt(r["G"]), fmt_ms(r),
-                fmt(r["Similitud"], 0, " %"), r["Parecido en"]))
+                fmt(r["Similitud"], 0, " %"), fmt(r["Estilo"], 0, " %"), ajuste(r), r["Parecido en"]))
         self.dibujar(res)
         self.estado.set(f"Comparación de {j['Name']} lista.")
 
