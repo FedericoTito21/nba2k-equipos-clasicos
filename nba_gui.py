@@ -21,16 +21,20 @@ import datetime
 import queue
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
 import pandas as pd
 
 import actualizar_datos
+import idioma
 import nba_core as core
 import nba_db
+from idioma import tr
 
 APP_TITULO = "NBA 2K · Equipos Clásicos"
-VERSION = "2.0"
+VERSION = "2.1"
+URL_KOFI = "https://ko-fi.com/federicotito"
 
 # Paleta
 FONDO = "#0f1115"
@@ -69,6 +73,8 @@ def estilo(root):
     s.configure("TButton", background=PANEL, foreground=TEXTO, bordercolor=BORDE,
                 focuscolor=PANEL, padding=(12, 6))
     s.map("TButton", background=[("active", BORDE)])
+    s.configure("Cafe.TButton", background=PANEL, foreground="#ffd27f", bordercolor=BORDE)
+    s.map("Cafe.TButton", background=[("active", BORDE)])
     s.configure("Accion.TButton", background=ACENTO, foreground="#111", bordercolor=ACENTO,
                 font=(FUENTE, 10, "bold"))
     s.map("Accion.TButton", background=[("active", "#ffa64d")])
@@ -140,7 +146,9 @@ def fmt_ms(fila, dec=1):
 # Aplicación
 # ---------------------------------------------------------------------------
 class App:
-    def __init__(self, root, df, con):
+    def __init__(self, root, df, con, actualizar_al_abrir=True, pestana=0):
+        global APP_TITULO
+        APP_TITULO = tr("NBA 2K · Equipos Clásicos")
         self.root = root
         self.df = df
         self.con = con
@@ -158,17 +166,26 @@ class App:
         ttk.Label(cab, text="🏀 " + APP_TITULO, style="Titulo.TLabel").pack(side="left")
         der = ttk.Frame(cab)
         der.pack(side="right")
-        ttk.Label(der, text="Comparar con la temporada:", style="Sub.TLabel").pack(side="left", padx=(0, 6))
+        ttk.Label(der, text=tr("Comparar con la temporada:"), style="Sub.TLabel").pack(side="left", padx=(0, 6))
         self.cb_actual = ttk.Combobox(der, values=self.temporadas[::-1], width=10, state="readonly")
         self.cb_actual.set(self.temporadas[-1])
         self.cb_actual.pack(side="left")
-        self.btn_actualizar = ttk.Button(der, text="⟳ Actualizar datos",
+        self.btn_actualizar = ttk.Button(der, text=tr("⟳ Actualizar datos"),
                                          command=lambda: self.iniciar_actualizacion(manual=True))
         self.btn_actualizar.pack(side="left", padx=(10, 0))
+        ttk.Button(der, text=tr("☕ Invítame a un café"), style="Cafe.TButton",
+                   command=lambda: webbrowser.open(URL_KOFI)).pack(side="left", padx=(8, 0))
+        # Idioma (se guarda y se rehace la ventana)
+        self.cb_idioma = ttk.Combobox(der, values=list(idioma.IDIOMAS.values()), width=8,
+                                      state="readonly")
+        self.cb_idioma.set(idioma.IDIOMAS[idioma.actual()])
+        self.cb_idioma.pack(side="left", padx=(8, 0))
+        self.cb_idioma.bind("<<ComboboxSelected>>", self.cambiar_idioma)
 
         ttk.Label(root, style="Info.TLabel",
-                  text="Encuentra el equivalente actual de cada jugador histórico para recrear "
-                       "plantillas clásicas en NBA 2K. MS = valoración general.").pack(
+                  text=tr("Encuentra el equivalente actual de cada jugador histórico para recrear "
+                          "plantillas clásicas en NBA 2K. MS = valoración general.  ·  Datos de "
+                          "Basketball-Reference.com (proyecto independiente, no oficial).")).pack(
             anchor="w", padx=22, pady=(0, 8))
 
         nb = ttk.Notebook(root)
@@ -177,15 +194,15 @@ class App:
         self.tab_equipo = ttk.Frame(nb)
         self.tab_jugador = ttk.Frame(nb)
         self.tab_consultas = ttk.Frame(nb)
-        nb.add(self.tab_equipo, text="  Equipo histórico  ")
-        nb.add(self.tab_jugador, text="  Jugador  ")
-        nb.add(self.tab_consultas, text="  Consultas  ")
+        nb.add(self.tab_equipo, text=f"  {tr('Equipo histórico')}  ")
+        nb.add(self.tab_jugador, text=f"  {tr('Jugador')}  ")
+        nb.add(self.tab_consultas, text=f"  {tr('Consultas')}  ")
 
         self.construir_equipo()
         self.construir_jugador()
 
-        self.estado = tk.StringVar(value=f"{len(df):,} temporadas de jugador cargadas "
-                                         f"({self.temporadas[0]} a {self.temporadas[-1]}).".replace(",", "."))
+        self.estado = tk.StringVar(value=tr("{n} temporadas de jugador cargadas ({desde} a {hasta}).").format(
+            n=idioma.miles(len(df)), desde=self.temporadas[0], hasta=self.temporadas[-1]))
         ttk.Label(root, textvariable=self.estado, style="Info.TLabel").pack(
             anchor="w", padx=22, pady=(0, 10))
         self.construir_consultas()
@@ -194,7 +211,28 @@ class App:
         self.cola = queue.Queue()
         self.hilo = None
         self.manual = False
-        root.after(1500, self.actualizar_auto)
+        self._auto = root.after(1500, self.actualizar_auto) if actualizar_al_abrir else None
+        self.nb.select(pestana)
+
+    def cambiar_idioma(self, _evt=None):
+        codigo = {v: k for k, v in idioma.IDIOMAS.items()}[self.cb_idioma.get()]
+        if codigo == idioma.actual():
+            return
+        if self.hilo is not None and self.hilo.is_alive():
+            messagebox.showinfo(APP_TITULO, tr("Espera a que termine la actualización de datos."))
+            self.cb_idioma.set(idioma.IDIOMAS[idioma.actual()])
+            return
+        try:
+            idioma.guardar_preferencia(nba_db.carpeta_usuario(), codigo)
+        except OSError:
+            idioma.cambiar(codigo)           # si no se puede guardar, al menos se cambia ahora
+        # Se rehace la ventana entera en el idioma nuevo, con los mismos datos
+        if self._auto:
+            self.root.after_cancel(self._auto)
+        pestana = self.nb.index(self.nb.select())
+        for w in self.root.winfo_children():
+            w.destroy()
+        App(self.root, self.df, self.con, actualizar_al_abrir=False, pestana=pestana)
 
     # ------------------------------------------------------------ Actualización
     def actualizar_auto(self):
@@ -213,7 +251,7 @@ class App:
             return
         self.manual = manual
         self.btn_actualizar.state(["disabled"])
-        self.estado.set("Buscando datos nuevos en Basketball-Reference…")
+        self.estado.set(tr("Buscando datos nuevos en Basketball-Reference…"))
         self.hilo = threading.Thread(target=self._hilo_actualizar, daemon=True)
         self.hilo.start()
         self.root.after(300, self._revisar_cola)
@@ -234,12 +272,13 @@ class App:
             while True:
                 msg = self.cola.get_nowait()
                 if msg[0] == "aviso":
-                    self.estado.set("Actualizando datos · " + str(msg[1]).strip())
+                    self.estado.set(tr("Actualizando datos") + " · " + str(msg[1]).strip())
                 elif msg[0] == "fin":
                     self._terminar_actualizacion(*msg[1:])
                     return
                 else:
-                    self._avisar_fin(f"No se pudieron actualizar los datos: {msg[1]}", error=True)
+                    self._avisar_fin(tr("No se pudieron actualizar los datos: {error}").format(error=msg[1]),
+                                    error=True)
                     return
         except queue.Empty:
             pass
@@ -251,18 +290,19 @@ class App:
                 con = nba_db.conectar(ruta)
                 df = core.cargar(con)
             except Exception as e:
-                self._avisar_fin(f"Datos descargados, pero no se pudieron cargar: {e}", error=True)
+                self._avisar_fin(tr("Datos descargados, pero no se pudieron cargar: {error}").format(error=e),
+                                 error=True)
                 return
             self.con.close()
             self.con, self.df = con, df
             self._refrescar_listas()
-            texto = f"Datos actualizados: {', '.join(hechas)}."
+            texto = tr("Datos actualizados: {temporadas}.").format(temporadas=", ".join(hechas))
             if errores:
-                texto += f" ({errores} temporada(s) con error.)"
+                texto += tr(" ({n} temporada(s) con error.)").format(n=errores)
         elif errores:
-            texto = "No se pudo conectar con Basketball-Reference: se usan los datos guardados."
+            texto = tr("No se pudo conectar con Basketball-Reference: se usan los datos guardados.")
         else:
-            texto = "Los datos ya estaban al día."
+            texto = tr("Los datos ya estaban al día.")
         self._avisar_fin(texto, error=bool(errores) and not hechas)
 
     def _avisar_fin(self, texto, error=False):
@@ -291,16 +331,16 @@ class App:
         barra = ttk.Frame(t, style="Panel.TFrame", padding=14)
         barra.pack(fill="x", pady=(10, 8))
 
-        ttk.Label(barra, text="Temporada", style="PanelSub.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(barra, text="Equipo", style="PanelSub.TLabel").grid(row=0, column=1, sticky="w", padx=(12, 0))
+        ttk.Label(barra, text=tr("Temporada"), style="PanelSub.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(barra, text=tr("Equipo"), style="PanelSub.TLabel").grid(row=0, column=1, sticky="w", padx=(12, 0))
         self.cb_eq_temp = ttk.Combobox(barra, values=self.temporadas, width=10, state="readonly")
         self.cb_eq_temp.grid(row=1, column=0, sticky="w")
         self.cb_eq_equipo = ttk.Combobox(barra, width=34, state="readonly")
         self.cb_eq_equipo.grid(row=1, column=1, sticky="w", padx=(12, 0))
-        ttk.Button(barra, text="Convertir equipo", style="Accion.TButton",
+        ttk.Button(barra, text=tr("Convertir equipo"), style="Accion.TButton",
                    command=self.convertir_equipo).grid(row=1, column=2, padx=(14, 0))
-        ttk.Button(barra, text="Exportar CSV", command=self.exportar).grid(row=1, column=3, padx=(8, 0))
-        ttk.Button(barra, text="Copiar", command=self.copiar).grid(row=1, column=4, padx=(8, 0))
+        ttk.Button(barra, text=tr("Exportar CSV"), command=self.exportar).grid(row=1, column=3, padx=(8, 0))
+        ttk.Button(barra, text=tr("Copiar"), command=self.copiar).grid(row=1, column=4, padx=(8, 0))
 
         self.cb_eq_temp.bind("<<ComboboxSelected>>", self.actualizar_equipos)
         if "1957-58" in self.temporadas:
@@ -311,15 +351,15 @@ class App:
         self.lbl_equipo = ttk.Label(t, text="", style="Sub.TLabel")
         self.lbl_equipo.pack(anchor="w", pady=(0, 6))
 
-        cols = ("Jugador", "Pos", "PJ", "Min", "MS", "Equivalente actual", "Equipo", "Similitud",
-                "Alternativas", "Nota")
+        cols = tuple(tr(c) for c in ("Jugador", "Pos", "PJ", "Min", "MS", "Equivalente actual",
+                                     "Equipo", "Similitud", "Alternativas", "Nota"))
         anchos = (170, 45, 40, 50, 55, 165, 115, 75, 240, 140)
         marco, self.tv_equipo = tabla(t, cols, anchos, alto=14)
         marco.pack(fill="both", expand=True)
         self.tv_equipo.bind("<Double-1>", self.abrir_jugador_desde_equipo)
         ttk.Label(t, style="Info.TLabel",
-                  text="Doble clic en un jugador para ver todos sus parecidos. "
-                       "No se repiten equivalentes dentro del mismo equipo. ★ = Hall of Fame.").pack(
+                  text=tr("Doble clic en un jugador para ver todos sus parecidos. "
+                          "No se repiten equivalentes dentro del mismo equipo. ★ = Hall of Fame.")).pack(
             anchor="w", pady=(6, 0))
 
     def actualizar_equipos(self, _evt=None):
@@ -337,11 +377,11 @@ class App:
         temporada = self.cb_eq_temp.get()
         idx = self.cb_eq_equipo.current()
         if not temporada or idx < 0:
-            messagebox.showinfo(APP_TITULO, "Elige una temporada y un equipo.")
+            messagebox.showinfo(APP_TITULO, tr("Elige una temporada y un equipo."))
             return
         codigo, nombre = self._equipos[idx]
         actual = self.cb_actual.get()
-        self.estado.set(f"Calculando {nombre} {temporada}…")
+        self.estado.set(tr("Calculando {equipo} {temporada}…").format(equipo=nombre, temporada=temporada))
         self.root.config(cursor="watch")
         self.root.update_idletasks()
         try:
@@ -363,12 +403,14 @@ class App:
                 r["Alternativas"], r["Nota"]))
         ms_medio = res.head(8)["MS"].mean() if len(res) else None
         aprox = "≈" if len(res) and res.head(8)["MS_est"].any() else ""
-        nota = ("  ·  ≈ = MS estimado (antes de 1951-52 no se apuntaban los minutos)"
+        nota = (tr("  ·  ≈ = MS estimado (antes de 1951-52 no se apuntaban los minutos)")
                 if len(res) and res["MS_est"].any() else "")
         self.lbl_equipo.config(
-            text=f"{nombre} {temporada}  ·  {len(res)} jugadores  ·  MS medio de los 8 con más minutos: "
-                 f"{aprox}{fmt(ms_medio, 1)}  ·  comparado con {actual}{nota}")
-        self.estado.set(f"{nombre} {temporada} convertido.")
+            text=tr("{equipo} {temporada}  ·  {n} jugadores  ·  MS medio de los 8 con más minutos: "
+                    "{ms}  ·  comparado con {actual}").format(
+                equipo=nombre, temporada=temporada, n=len(res), ms=aprox + fmt(ms_medio, 1),
+                actual=actual) + nota)
+        self.estado.set(tr("{equipo} {temporada} convertido.").format(equipo=nombre, temporada=temporada))
 
     def abrir_jugador_desde_equipo(self, _evt=None):
         sel = self.tv_equipo.selection()
@@ -385,7 +427,7 @@ class App:
 
     def exportar(self):
         if self.ultimo_equipo is None:
-            messagebox.showinfo(APP_TITULO, "Primero convierte un equipo.")
+            messagebox.showinfo(APP_TITULO, tr("Primero convierte un equipo."))
             return
         r = self.ultimo_equipo
         sugerido = f"{r['EquipoHist'].iloc[0]} {r['Temporada'].iloc[0]}.csv".replace("/", "-")
@@ -397,25 +439,27 @@ class App:
                 "Similitud", "Alternativas", "Nota"]
         salida = r[cols].copy()
         salida["MS"] = salida["MS"].round(1)
-        salida["MS_est"] = salida["MS_est"].map({True: "Sí", False: ""})
-        salida = salida.rename(columns={"MS_est": "MS estimado"})
+        salida["MS_est"] = salida["MS_est"].map({True: tr("Sí"), False: ""})
         salida["Similitud"] = salida["Similitud"].round(0)
-        salida.to_csv(ruta, index=False, sep=";", encoding="utf-8-sig", decimal=",",
+        nombres = {"G": "PJ", "MP": "Min", "MS_est": "MS estimado", "Equivalente": "Equivalente actual"}
+        salida = salida.rename(columns={c: tr(nombres.get(c, c)) for c in salida.columns})
+        sep, decimal = idioma.formato_csv()
+        salida.to_csv(ruta, index=False, sep=sep, encoding="utf-8-sig", decimal=decimal,
                       quoting=csv.QUOTE_MINIMAL)
-        self.estado.set(f"Exportado a {ruta}")
+        self.estado.set(tr("Exportado a {ruta}").format(ruta=ruta))
 
     def copiar(self):
         if self.ultimo_equipo is None:
-            messagebox.showinfo(APP_TITULO, "Primero convierte un equipo.")
+            messagebox.showinfo(APP_TITULO, tr("Primero convierte un equipo."))
             return
         r = self.ultimo_equipo
-        lineas = [f"{r['EquipoHist'].iloc[0]} {r['Temporada'].iloc[0]} → NBA 2K "
-                  f"(comparado con {r['Comparado'].iloc[0]})"]
+        lineas = [tr("{equipo} {temporada} → NBA 2K (comparado con {actual})").format(
+            equipo=r["EquipoHist"].iloc[0], temporada=r["Temporada"].iloc[0], actual=r["Comparado"].iloc[0])]
         for _, f in r.iterrows():
             lineas.append(f"{f['Jugador']} ({f['Pos']}) · MS {fmt_ms(f, 0)} → {f['Equivalente'] or '—'}")
         self.root.clipboard_clear()
         self.root.clipboard_append("\n".join(lineas))
-        self.estado.set("Plantilla copiada al portapapeles.")
+        self.estado.set(tr("Plantilla copiada al portapapeles."))
 
     # ----------------------------------------------------------------- Jugador
     def construir_jugador(self):
@@ -425,7 +469,7 @@ class App:
         barra = ttk.Frame(t, style="Panel.TFrame", padding=14)
         barra.pack(fill="x", pady=(10, 8))
         for i, txt in enumerate(["Jugador (escribe para buscar)", "Temporada", "Equipo", "Modo"]):
-            ttk.Label(barra, text=txt, style="PanelSub.TLabel").grid(
+            ttk.Label(barra, text=tr(txt), style="PanelSub.TLabel").grid(
                 row=0, column=i, sticky="w", padx=(0 if i == 0 else 12, 0))
         self.cb_jugador = ttk.Combobox(barra, values=self.jugadores, width=30)
         self.cb_jugador.grid(row=1, column=0, sticky="w")
@@ -438,11 +482,11 @@ class App:
         modos = ttk.Frame(barra, style="Panel.TFrame")
         modos.grid(row=1, column=3, sticky="w", padx=(12, 0))
         for m in ("Auto", "Clásico", "Moderno"):
-            ttk.Radiobutton(modos, text=m, value=m, variable=self.modo).pack(side="left", padx=(0, 8))
+            ttk.Radiobutton(modos, text=tr(m), value=m, variable=self.modo).pack(side="left", padx=(0, 8))
 
-        ttk.Button(barra, text="Buscar parecidos", style="Accion.TButton",
+        ttk.Button(barra, text=tr("Buscar parecidos"), style="Accion.TButton",
                    command=self.buscar).grid(row=1, column=4, padx=(10, 0))
-        ttk.Button(barra, text="Rol", command=self.mostrar_rol).grid(row=1, column=5, padx=(8, 0))
+        ttk.Button(barra, text=tr("Rol"), command=self.mostrar_rol).grid(row=1, column=5, padx=(8, 0))
 
         self.cb_jugador.bind("<KeyRelease>", self.filtrar_jugadores)
         self.cb_jugador.bind("<<ComboboxSelected>>", self.al_elegir_jugador)
@@ -451,14 +495,15 @@ class App:
 
         info = ttk.Frame(t, style="Panel.TFrame", padding=(14, 10))
         info.pack(fill="x", pady=(0, 8))
-        self.lbl_ms = ttk.Label(info, text="Elige un jugador histórico.", style="Grande.TLabel")
+        self.lbl_ms = ttk.Label(info, text=tr("Elige un jugador histórico."), style="Grande.TLabel")
         self.lbl_ms.pack(anchor="w")
         self.lbl_info = ttk.Label(info, text="", style="PanelSub.TLabel", wraplength=1080)
         self.lbl_info.pack(anchor="w", pady=(4, 0))
 
         cuerpo = ttk.Frame(t)
         cuerpo.pack(fill="both", expand=True)
-        cols = ("#", "Jugador", "Equipo", "Pos", "PJ", "MS", "Similitud", "Estilo", "Ajuste", "Parecido en")
+        cols = tuple(tr(c) for c in ("#", "Jugador", "Equipo", "Pos", "PJ", "MS", "Similitud", "Estilo",
+                                     "Ajuste", "Parecido en"))
         anchos = (30, 150, 60, 45, 40, 55, 70, 55, 115, 150)
         # El gráfico se coloca primero para que conserve su ancho; la tabla
         # ocupa el resto (si no, las columnas de la tabla lo aplastan)
@@ -492,7 +537,7 @@ class App:
     def id_actual(self):
         j, t, e = self.cb_jugador.get().strip(), self.cb_temp.get(), self.cb_equipo.get()
         if not (j and t and e):
-            messagebox.showinfo(APP_TITULO, "Elige jugador, temporada y equipo.")
+            messagebox.showinfo(APP_TITULO, tr("Elige jugador, temporada y equipo."))
             return None
         return f"{j}{t}{e}"
 
@@ -509,16 +554,17 @@ class App:
             return
         j = info["jugador"]
         roles, _ = core.calcular_rol(self.df, pid)
-        rol_txt = f"  ·  Rol: {' / '.join(roles)}" if roles else ""
+        rol_txt = f"  ·  {tr('Rol')}: {' / '.join(tr(r) for r in roles)}" if roles else ""
         self.lbl_ms.config(text=f"{j['Name']} ({j['Season']}, {j['Tm']}, {j['Pos'] or '?'})  ·  "
-                                f"MS {fmt_ms(j)}{' (estimado)' if j.get('MS_est', False) else ''}"
+                                f"MS {fmt_ms(j)}{tr(' (estimado)') if j.get('MS_est', False) else ''}"
                                 f"{rol_txt}")
-        self.lbl_info.config(text=f"Modo {info['modo']} contra {actual}  ·  posiciones: "
-                                  f"{', '.join(info['posiciones'])}  ·  Similitud = parecido de estilo "
-                                  f"menos posición (−{core.PENAL_POSICION} por puesto) y nivel de MS "
-                                  f"(hasta −{core.PENAL_MS_MAX})  ·  PJ ≥ {info['min_g']}, "
-                                  f"MIN ≥ {info['min_mp']}  ·  estadísticas usadas ({len(info['stats_usadas'])}): "
-                                  f"{', '.join(info['stats_usadas'])}")
+        self.lbl_info.config(text=tr(
+            "Modo {modo} contra {actual}  ·  posiciones: {posiciones}  ·  Similitud = parecido de "
+            "estilo menos posición (−{pen_pos} por puesto) y nivel de MS (hasta −{pen_ms})  ·  "
+            "PJ ≥ {min_g}, MIN ≥ {min_mp}  ·  estadísticas usadas ({n}): {stats}").format(
+            modo=tr(info["modo"]), actual=actual, posiciones=", ".join(info["posiciones"]),
+            pen_pos=core.PENAL_POSICION, pen_ms=core.PENAL_MS_MAX, min_g=info["min_g"],
+            min_mp=info["min_mp"], n=len(info["stats_usadas"]), stats=", ".join(info["stats_usadas"])))
         tv = self.tv_jug
         tv.delete(*tv.get_children())
         for i, r in res.iterrows():
@@ -526,7 +572,7 @@ class App:
                 i + 1, r["Name"], r["Equipo"], r["Pos"], fmt(r["G"]), fmt_ms(r),
                 fmt(r["Similitud"], 0, " %"), fmt(r["Estilo"], 0, " %"), ajuste(r), r["Parecido en"]))
         self.dibujar(res)
-        self.estado.set(f"Comparación de {j['Name']} lista.")
+        self.estado.set(tr("Comparación de {jugador} lista.").format(jugador=j["Name"]))
 
     def mostrar_rol(self):
         pid = self.id_actual()
@@ -538,12 +584,12 @@ class App:
             messagebox.showwarning(APP_TITULO, str(e))
             return
         if not roles:
-            messagebox.showinfo(APP_TITULO, "No hay estadísticas suficientes para calcular el rol.")
+            messagebox.showinfo(APP_TITULO, tr("No hay estadísticas suficientes para calcular el rol."))
             return
-        detalle = "\n".join(f"{r}: {v:+.2f}" for r, v in sorted(punt.items(), key=lambda x: -x[1]))
-        messagebox.showinfo(APP_TITULO, f"Rol principal: {roles[0]}\n"
-                                        f"Secundario: {roles[1] if len(roles) > 1 else '—'}\n\n"
-                                        f"Puntuación (desviaciones respecto a su temporada):\n{detalle}")
+        detalle = "\n".join(f"{tr(r)}: {v:+.2f}" for r, v in sorted(punt.items(), key=lambda x: -x[1]))
+        messagebox.showinfo(APP_TITULO, tr("Rol principal: {principal}\nSecundario: {secundario}\n\n"
+                                           "Puntuación (desviaciones respecto a su temporada):\n{detalle}").format(
+            principal=tr(roles[0]), secundario=tr(roles[1]) if len(roles) > 1 else "—", detalle=detalle))
 
     # --------------------------------------------------------------- Consultas
     def construir_consultas(self):
@@ -553,8 +599,8 @@ class App:
 
         barra = ttk.Frame(t, style="Panel.TFrame", padding=14)
         barra.pack(fill="x", pady=(10, 8))
-        ttk.Label(barra, text="Consulta", style="PanelSub.TLabel").grid(row=0, column=0, sticky="w")
-        ttk.Label(barra, text="Temporada (:temporada)", style="PanelSub.TLabel").grid(
+        ttk.Label(barra, text=tr("Consulta"), style="PanelSub.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Label(barra, text=tr("Temporada (:temporada)"), style="PanelSub.TLabel").grid(
             row=0, column=1, sticky="w", padx=(12, 0))
         self.cb_consulta = ttk.Combobox(barra, width=36, state="readonly")
         self.cb_consulta.grid(row=1, column=0, sticky="w")
@@ -562,9 +608,9 @@ class App:
                                          state="readonly")
         self.cb_cons_temp.set(self.temporadas[-1])
         self.cb_cons_temp.grid(row=1, column=1, sticky="w", padx=(12, 0))
-        ttk.Button(barra, text="Ejecutar", style="Accion.TButton",
+        ttk.Button(barra, text=tr("Ejecutar"), style="Accion.TButton",
                    command=self.ejecutar_consulta).grid(row=1, column=2, padx=(14, 0))
-        ttk.Button(barra, text="Exportar CSV", command=self.exportar_consulta).grid(
+        ttk.Button(barra, text=tr("Exportar CSV"), command=self.exportar_consulta).grid(
             row=1, column=3, padx=(8, 0))
         self.cb_consulta.bind("<<ComboboxSelected>>", self.al_elegir_consulta)
         self.cb_cons_temp.bind("<<ComboboxSelected>>", self.ejecutar_consulta)
@@ -579,12 +625,12 @@ class App:
         acciones.pack(fill="x")
         for texto, accion in (("Guardar como…", self.guardar_consulta), ("Borrar", self.borrar_consulta),
                               ("Restaurar", self.restaurar_consulta), ("Tablas y columnas", self.ver_tablas)):
-            b = ttk.Button(acciones, text=texto, command=accion, padding=(8, 4))
+            b = ttk.Button(acciones, text=tr(texto), command=accion, padding=(8, 4))
             b.pack(side="left", padx=(0, 6))
             if texto == "Borrar":
                 self.btn_borrar_consulta = b
         ttk.Label(lado, style="PanelSub.TLabel", padding=(10, 8, 10, 0),
-                  text="SQL editable · Ctrl+Enter para ejecutar · solo lectura").pack(anchor="w")
+                  text=tr("SQL editable · Ctrl+Enter para ejecutar · solo lectura")).pack(anchor="w")
         self.txt_sql = tk.Text(lado, width=46, bg=PANEL, fg=TEXTO, insertbackground=TEXTO,
                                relief="flat", font=("Consolas", 10), wrap="word", padx=10,
                                pady=10, undo=True)
@@ -600,7 +646,7 @@ class App:
         self.marco_consulta.pack(side="left", fill="both", expand=True)
         self.tv_consulta = None
 
-        self.refrescar_lista_consultas(list(nba_db.CONSULTAS)[0])
+        self.refrescar_lista_consultas(tr(list(nba_db.CONSULTAS)[0]))
         self.al_elegir_consulta()
 
     # Las consultas del usuario salen con ★ delante
@@ -610,10 +656,11 @@ class App:
     def _sql_guardado(self, etiqueta):
         if self._es_mia(etiqueta):
             return self.mis_consultas.get(etiqueta[2:], "")
-        return nba_db.CONSULTAS.get(etiqueta, "").strip()
+        clave = {tr(k): k for k in nba_db.CONSULTAS}.get(etiqueta)
+        return nba_db.sql_consulta(clave).strip() if clave else ""
 
     def refrescar_lista_consultas(self, elegir=None):
-        etiquetas = list(nba_db.CONSULTAS) + [f"★ {n}" for n in sorted(self.mis_consultas)]
+        etiquetas = [tr(k) for k in nba_db.CONSULTAS] + [f"★ {n}" for n in sorted(self.mis_consultas)]
         self.cb_consulta["values"] = etiquetas
         self.cb_consulta.set(elegir if elegir in etiquetas else etiquetas[0])
 
@@ -633,7 +680,7 @@ class App:
         try:
             res, hay_mas = nba_db.ejecutar_sql(self.con, sql, self.cb_cons_temp.get())
         except Exception as e:      # error de SQL: se avisa en vez de cerrar la app
-            messagebox.showwarning(APP_TITULO, f"Error en la consulta:\n\n{e}")
+            messagebox.showwarning(APP_TITULO, tr("Error en la consulta:\n\n{error}").format(error=e))
             return
         self.ultima_consulta = res
 
@@ -658,44 +705,46 @@ class App:
             self.tv_consulta.insert("", "end", tags=["par"] if i % 2 else [],
                                     values=["—" if pd.isna(v) else v for v in fila])
         editada = sql != self._sql_guardado(self.cb_consulta.get()).strip()
-        self.estado.set(f"{self.cb_consulta.get()}{' (editada)' if editada else ''}: {len(res)} filas"
-                        + (f" (se muestran las primeras {nba_db.MAX_FILAS})." if hay_mas else "."))
+        self.estado.set(tr("{consulta}: {n} filas").format(
+            consulta=self.cb_consulta.get() + (tr(" (editada)") if editada else ""), n=len(res))
+            + (tr(" (se muestran las primeras {max}).").format(max=nba_db.MAX_FILAS) if hay_mas else "."))
 
     def guardar_consulta(self):
         actual = self.cb_consulta.get()
-        nombre = simpledialog.askstring(APP_TITULO, "Nombre de la consulta:", parent=self.root,
+        nombre = simpledialog.askstring(APP_TITULO, tr("Nombre de la consulta:"), parent=self.root,
                                         initialvalue=actual[2:] if self._es_mia(actual) else "")
         if not nombre or not nombre.strip():
             return
         nombre = nombre.strip()
-        if nombre in nba_db.CONSULTAS:
-            messagebox.showwarning(APP_TITULO, "Ya hay una consulta del programa con ese nombre. "
-                                               "Elige otro.")
+        if nombre in nba_db.CONSULTAS or nombre in {tr(k) for k in nba_db.CONSULTAS}:
+            messagebox.showwarning(APP_TITULO, tr("Ya hay una consulta del programa con ese nombre. "
+                                                  "Elige otro."))
             return
         if nombre in self.mis_consultas and not messagebox.askyesno(
-                APP_TITULO, f"Ya tienes una consulta llamada «{nombre}». ¿Quieres reemplazarla?"):
+                APP_TITULO, tr("Ya tienes una consulta llamada «{nombre}». ¿Quieres reemplazarla?").format(
+                    nombre=nombre)):
             return
         self.mis_consultas[nombre] = self.txt_sql.get("1.0", "end").strip()
         try:
             nba_db.guardar_mis_consultas(self.mis_consultas)
         except OSError as e:
-            messagebox.showwarning(APP_TITULO, f"No se pudo guardar la consulta:\n\n{e}")
+            messagebox.showwarning(APP_TITULO, tr("No se pudo guardar la consulta:\n\n{error}").format(error=e))
             return
         self.refrescar_lista_consultas(f"★ {nombre}")
         self.btn_borrar_consulta.state(["!disabled"])
-        self.estado.set(f"Consulta «{nombre}» guardada.")
+        self.estado.set(tr("Consulta «{nombre}» guardada.").format(nombre=nombre))
 
     def borrar_consulta(self):
         actual = self.cb_consulta.get()
         if not self._es_mia(actual):
             return
-        if not messagebox.askyesno(APP_TITULO, f"¿Borrar la consulta «{actual[2:]}»?"):
+        if not messagebox.askyesno(APP_TITULO, tr("¿Borrar la consulta «{nombre}»?").format(nombre=actual[2:])):
             return
         self.mis_consultas.pop(actual[2:], None)
         try:
             nba_db.guardar_mis_consultas(self.mis_consultas)
         except OSError as e:
-            messagebox.showwarning(APP_TITULO, f"No se pudo borrar la consulta:\n\n{e}")
+            messagebox.showwarning(APP_TITULO, tr("No se pudo borrar la consulta:\n\n{error}").format(error=e))
             return
         self.refrescar_lista_consultas()
         self.al_elegir_consulta()
@@ -706,12 +755,12 @@ class App:
 
     def ver_tablas(self):
         v = tk.Toplevel(self.root)
-        v.title("Tablas y columnas")
+        v.title(tr("Tablas y columnas"))
         v.configure(bg=FONDO)
         v.geometry("760x520")
-        ayuda = ("Puedes usar :temporada (la temporada elegida arriba). Los nombres con "
-                 "símbolos van entre comillas dobles: \"FG%\", \"3P\", \"WS/48\".\n"
-                 "La vista v_estadisticas ya une las tablas y trae las métricas (MS, FDS, MG…).\n\n")
+        ayuda = tr("Puedes usar :temporada (la temporada elegida arriba). Los nombres con "
+                   "símbolos van entre comillas dobles: \"FG%\", \"3P\", \"WS/48\".\n"
+                   "La vista v_estadisticas ya une las tablas y trae las métricas (MS, FDS, MG…).\n\n")
         txt = tk.Text(v, bg=PANEL, fg=TEXTO, relief="flat", font=("Consolas", 10), wrap="word",
                       padx=12, pady=12)
         sb = ttk.Scrollbar(v, orient="vertical", command=txt.yview)
@@ -723,22 +772,23 @@ class App:
 
     def exportar_consulta(self):
         if self.ultima_consulta is None or self.ultima_consulta.empty:
-            messagebox.showinfo(APP_TITULO, "Primero ejecuta una consulta con resultados.")
+            messagebox.showinfo(APP_TITULO, tr("Primero ejecuta una consulta con resultados."))
             return
         sugerido = self.cb_consulta.get().replace("★ ", "").replace("/", "-") + ".csv"
         ruta = filedialog.asksaveasfilename(defaultextension=".csv", initialfile=sugerido,
                                             filetypes=[("CSV", "*.csv")])
         if not ruta:
             return
-        self.ultima_consulta.to_csv(ruta, index=False, sep=";", encoding="utf-8-sig", decimal=",")
-        self.estado.set(f"Exportado a {ruta}")
+        sep, decimal = idioma.formato_csv()
+        self.ultima_consulta.to_csv(ruta, index=False, sep=sep, encoding="utf-8-sig", decimal=decimal)
+        self.estado.set(tr("Exportado a {ruta}").format(ruta=ruta))
 
     def dibujar(self, res):
         c = self.grafico
         c.delete("all")
         c.update_idletasks()
         ancho, alto = c.winfo_width() or 340, c.winfo_height() or 300
-        c.create_text(14, 16, anchor="w", text="Similitud", fill=TEXTO, font=(FUENTE, 10, "bold"))
+        c.create_text(14, 16, anchor="w", text=tr("Similitud"), fill=TEXTO, font=(FUENTE, 10, "bold"))
         if res.empty:
             return
         n = len(res)
@@ -763,13 +813,14 @@ def main():
         root.iconbitmap(core.ruta_recurso("nba.ico"))
     except tk.TclError:
         pass
+    idioma.cargar_preferencia(nba_db.carpeta_usuario())      # inglés si no hay nada guardado
     try:
         con = nba_db.conectar()
         df = core.cargar(con)
     except Exception as e:      # base de datos ausente o dañada
         root.withdraw()
-        messagebox.showerror(APP_TITULO, "No se pudieron cargar los datos (nba.db).\n\n"
-                                         f"Detalle: {e}")
+        messagebox.showerror(tr("NBA 2K · Equipos Clásicos"),
+                             tr("No se pudieron cargar los datos (nba.db).\n\nDetalle: {error}").format(error=e))
         root.destroy()
         return
     App(root, df, con)

@@ -13,6 +13,8 @@ Trabaja sobre una **base de datos SQLite** con más de 22.000 temporadas de juga
 
 ## Qué hace
 
+- **Inglés y español**: el programa se abre en inglés y se puede cambiar a español desde el selector de arriba a la derecha (se recuerda para la próxima vez). Los textos están en `idioma.py`.
+
 - **Equipo histórico**: eliges una temporada y un equipo, y para cada jugador te da su valoración (MS), su equivalente actual, alternativas y el porcentaje de parecido. No repite equivalentes dentro de un mismo equipo. Se puede exportar a CSV.
 - **Jugador**: compara un jugador concreto con los de la temporada que elijas, te dice en qué estadísticas se parece más y calcula su rol (tirador, anotador, defensor…).
 - **Datos siempre al día**: al abrirse (como mucho una vez cada 12 horas) descarga en segundo plano de Basketball-Reference la temporada en curso, la anterior y las que falten o estén incompletas. También hay un botón «Actualizar datos». No hace falta recompilar: el `.exe` guarda la copia actualizada en `%LOCALAPPDATA%\NBA2K Equipos Clasicos`.
@@ -58,6 +60,7 @@ Python · **SQLite / SQL** · pandas · NumPy · Tkinter · PyInstaller
 | `nba_db.py` | Acceso a la base de datos: crear, guardar, leer y consultas |
 | `nba_core.py` | Lógica: comparación, rol y conversión de equipos |
 | `nba_gui.py` | Interfaz de escritorio (Tkinter) |
+| `idioma.py` | Textos en inglés y español (`tr()`) e idioma elegido |
 | `actualizar_datos.py` | Descarga temporadas de Basketball-Reference y las guarda en la base de datos |
 | `limpiar_datos.py` | Importa y limpia el Excel original (`NBAStats.xlsx`) |
 | `compilar.bat` | Genera el `.exe` con los datos dentro |
@@ -84,6 +87,14 @@ python nba_gui.py
 - MG = ((WS / G × 100 + PER) / 4 × 2) + 70
 
 **Antes de 1951-52** no se apuntaban los minutos jugados, así que no hay PER y el MS no se puede calcular tal cual. Para esas temporadas se usa un **PER estimado** con lo que sí existe (puntos, asistencias, faltas, FG%, TS%, tiros libres y Win Shares por partido, todo relativo a su temporada). El modelo se ajusta con 1951-52 a 1960-61, que tienen PER real: se equivoca de media ±1,3 de PER (±0,6 de MS). Esos MS salen con «≈» delante, solo se calculan con 10 partidos o más y el PER estimado no se usa para comparar jugadores.
+
+## ☕ Apoya el proyecto
+
+El programa es gratis. Si te resulta útil y quieres apoyar que siga mejorándolo, puedes invitarme a un café en **[Ko-fi](https://ko-fi.com/federicotito)**. ¡Gracias!
+
+## Fuente de los datos
+
+Los datos son de [Basketball-Reference.com](https://www.basketball-reference.com). Este es un proyecto independiente y sin ánimo de lucro, sin relación con la NBA, 2K ni Sports Reference.
 
 ## Autor
 
