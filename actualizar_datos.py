@@ -22,6 +22,7 @@ descarga solo las temporadas recientes, en segundo plano, sin recompilar nada.
 """
 import datetime
 import io
+import re
 import sys
 import time
 import urllib.error
@@ -87,13 +88,20 @@ def descargar_tabla(anio_fin, tipo, aviso=_print, intentos=3):
         time.sleep(ESPERA)
     # Algunas tablas vienen dentro de comentarios HTML
     html = html.replace("<!--", "").replace("-->", "")
-    tablas = [t for t in pd.read_html(io.StringIO(html)) if "Player" in map(str, t.columns)]
+    # extract_links: cada celda llega como (texto, enlace); del enlace del
+    # jugador sale su código ('/players/d/dunlemi02.html' -> 'dunlemi02')
+    tablas = [t for t in pd.read_html(io.StringIO(html), extract_links="body")
+              if "Player" in map(str, t.columns)]
     if not tablas:
         return None
     t = max(tablas, key=len)
     if isinstance(t.columns, pd.MultiIndex):
         t.columns = t.columns.get_level_values(-1)
     t = t.loc[:, ~t.columns.astype(str).str.startswith("Unnamed")]
+    enlaces = t["Player"].map(lambda c: c[1] if isinstance(c, tuple) else None)
+    t = t.apply(lambda col: col.map(lambda c: c[0] if isinstance(c, tuple) else c))
+    t["bref_id"] = enlaces.astype("string").str.extract(r"/players/\w/([^/.]+)\.html", expand=False)
+    t = t[t["bref_id"].notna()]                                   # fuera "League Average"
     t = t[t["Player"].astype(str).ne("Player")]                 # cabeceras repetidas
     t = t[~t["Player"].astype(str).str.contains("League Average", na=False)]
     return t.rename(columns=RENOMBRAR)
@@ -103,10 +111,10 @@ URL_HOF = "https://www.basketball-reference.com/awards/hof.html"
 
 
 def salon_de_la_fama():
-    """Nombres de los miembros del Hall of Fame que jugaron en la NBA/ABA (los
-    que tienen ficha de jugador en Basketball-Reference), sea cual sea la
-    categoría por la que entraron. Basketball-Reference ya no los marca con
-    "*" en las tablas de temporadas, así que se saca de su lista oficial."""
+    """Códigos de Basketball-Reference de los miembros del Hall of Fame que
+    jugaron en la NBA/ABA, sea cual sea la categoría por la que entraron.
+    Basketball-Reference ya no los marca con "*" en las tablas de
+    temporadas, así que se saca de su lista oficial."""
     req = urllib.request.Request(URL_HOF, headers={"User-Agent": "Mozilla/5.0 (NBA2K Equipos Clasicos)"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -114,13 +122,12 @@ def salon_de_la_fama():
     finally:
         time.sleep(ESPERA)
     doc = lxml.html.fromstring(html.replace("<!--", "").replace("-->", ""))
-    nombres = set()
-    for celda in doc.xpath("//td[@data-stat='name_full']"):
-        if celda.xpath(".//a[starts-with(@href, '/players/')]"):
-            nombre = (celda.text or "").replace("\xa0", " ").strip()
-            if nombre:
-                nombres.add(nombre)
-    return nombres
+    codigos = set()
+    for enlace in doc.xpath("//td[@data-stat='name_full']//a[starts-with(@href, '/players/')]/@href"):
+        m = re.search(r"/players/\w/([^/.]+)\.html", enlace)
+        if m:
+            codigos.add(m.group(1))
+    return codigos
 
 
 def temporada(anio_fin, aviso=_print):
@@ -134,10 +141,8 @@ def temporada(anio_fin, aviso=_print):
     if tot is None or adv is None:
         raise ValueError("faltan tablas en Basketball-Reference")
 
-    clave = ["Name", "Tm"]
-    # Basketball-Reference marca con "*" a los del Hall of Fame
-    hof = set(pg.loc[pg["Name"].astype(str).str.contains("*", regex=False), "Name"]
-              .astype(str).str.replace("*", "", regex=False).str.strip())
+    clave = ["bref_id", "Tm"]        # el código, no el nombre: hay homónimos
+
     def normalizar(t):
         t = t.copy()
         t["Name"] = t["Name"].astype(str).str.replace("*", "", regex=False).str.strip()
@@ -147,7 +152,7 @@ def temporada(anio_fin, aviso=_print):
     pg, tot, adv = normalizar(pg), normalizar(tot), normalizar(adv)
 
     # En las primeras temporadas no existen algunas columnas (GS, MP…)
-    base = pg[[c for c in ["Name", "Age", "Tm", "Pos", "G", "GS"] + POR_PARTIDO + PORCENTAJES
+    base = pg[[c for c in ["bref_id", "Name", "Age", "Tm", "Pos", "G", "GS"] + POR_PARTIDO + PORCENTAJES
                if c in pg.columns]].copy()
     tot_cols = [c for c in POR_PARTIDO if c in tot.columns]
     tot = tot[clave + tot_cols].rename(columns={c: f"{c}_tot" for c in tot_cols})
@@ -155,12 +160,12 @@ def temporada(anio_fin, aviso=_print):
 
     df = base.merge(tot, on=clave, how="left").merge(adv, on=clave, how="left")
     for c in df.columns:
-        if c not in ("Name", "Tm", "Pos"):
+        if c not in ("bref_id", "Name", "Tm", "Pos"):
             df[c] = pd.to_numeric(df[c], errors="coerce")
     df["Season"] = etiqueta(anio_fin)
     df["Lg"] = liga(anio_fin)
     df["Pos"] = df["Pos"].fillna("").astype(str) if "Pos" in df.columns else ""
-    df["HOF"] = df["Name"].isin(hof)
+    df["HOF"] = False                # se marca después, con la lista oficial
     aviso(f"{etiqueta(anio_fin)}: {len(df)} jugadores")
     return df
 
@@ -189,9 +194,6 @@ def actualizar(ruta=None, anios=None, recientes=False, aviso=_print):
     para enseguida. Solo apunta la fecha de actualización si todo fue bien."""
     con = nba_db.conectar(ruta, crear=True)
     try:
-        unidos = nba_db.unificar_duplicados(con)
-        if unidos:
-            aviso(f"Unificados {unidos} jugadores repetidos con y sin tildes.")
         anios = anios or anios_pendientes(con, recientes)
         aviso("Temporadas a descargar: " + (", ".join(etiqueta(a) for a in anios) or "ninguna"))
 

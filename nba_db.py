@@ -14,13 +14,13 @@ import os
 import shutil
 import sqlite3
 import sys
-import unicodedata
 
 import pandas as pd
 
 ARCHIVO_BD = "nba.db"
 ARCHIVO_ESQUEMA = "schema.sql"
 NOMBRE_APP = "NBA2K Equipos Clasicos"   # carpeta de datos del usuario
+VERSION_ESQUEMA = 2          # 2 = jugadores identificados por código de Basketball-Reference
 ANIO_MODERNO = 1980          # desde 1980-81 se considera era Moderna
 
 EQUIPOS = {
@@ -67,13 +67,6 @@ _ESTADISTICAS = [
 ]
 
 
-def clave_nombre(n):
-    """'Manu Ginóbili' y 'Manu Ginobili' son el mismo jugador: sin tildes,
-    sin puntos y en minúsculas."""
-    n = unicodedata.normalize("NFKD", str(n))
-    return "".join(c for c in n if not unicodedata.combining(c)).replace(".", "").lower().strip()
-
-
 def _col_sql(c):
     if c in _ESPECIALES:
         return _ESPECIALES[c]
@@ -107,16 +100,23 @@ def carpeta_usuario():
     return os.path.join(base, NOMBRE_APP)
 
 
+def _esquema_actual(con):
+    """True si la base de datos ya identifica a los jugadores por código."""
+    return any(c[1] == "bref_id" for c in con.execute("PRAGMA table_info(jugadores)"))
+
+
 def _version(ruta):
-    """(última temporada, nº de filas) de una nba.db, para saber cuál es más nueva."""
+    """(esquema al día, última temporada, nº de filas) de una nba.db, para
+    saber cuál es más nueva."""
     try:
         con = sqlite3.connect(f"file:{ruta}?mode=ro", uri=True)
         try:
-            return con.execute("SELECT MAX(temporada), COUNT(*) FROM estadisticas").fetchone()
+            return (_esquema_actual(con),) + tuple(
+                con.execute("SELECT MAX(temporada), COUNT(*) FROM estadisticas").fetchone())
         finally:
             con.close()
     except sqlite3.Error:
-        return ("", 0)
+        return (False, "", 0)
 
 
 def _empaquetada(ruta):
@@ -165,6 +165,15 @@ def conectar(ruta=None, crear=False):
                                 "Créala con actualizar_datos.py o nba_db.py.")
     con = sqlite3.connect(ruta, timeout=15)
     con.execute("PRAGMA foreign_keys = ON")
+    if crear and not _esquema_actual(con) and con.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'jugadores'").fetchone():
+        # Base de datos antigua (jugadores por nombre): no se pueden separar los
+        # homónimos sin volver a descargar, así que se vacía y se descarga todo.
+        with con:
+            con.execute("DROP VIEW IF EXISTS v_estadisticas")
+            con.execute("DROP TABLE IF EXISTS estadisticas")
+            con.execute("DROP TABLE IF EXISTS jugadores")
+            con.execute("DROP TABLE IF EXISTS meta")
     if crear:
         with open(ruta_recurso(ARCHIVO_ESQUEMA), encoding="utf-8") as f:
             con.executescript(f.read())
@@ -179,17 +188,14 @@ def _anio(season):
 
 
 def guardar(con, df):
-    """Guarda las temporadas de `df` (columnas de Basketball-Reference: Name,
-    Season, Tm, Lg, HOF, G, PTS…). Las temporadas que ya existían se reemplazan
+    """Guarda las temporadas de `df` (columnas de Basketball-Reference: bref_id,
+    Name, Season, Tm, Lg, G, PTS…). Las temporadas que ya existían se reemplazan
     enteras. Todo va en una transacción: si algo falla no se guarda nada."""
-    # Si ya existe el mismo jugador escrito con o sin tildes, se usa ese nombre
-    # (así no aparece dos veces, como pasaba con Ginóbili / Ginobili)
-    existentes = {}
-    for (n,) in con.execute("SELECT nombre FROM jugadores ORDER BY id"):
-        existentes.setdefault(clave_nombre(n), n)
     df = df.copy()
-    df["Name"] = [existentes.get(clave_nombre(n), n) for n in df["Name"]]
-    df = df.drop_duplicates(subset=["Name", "Season", "Tm"], keep="first")
+    if "bref_id" not in df.columns:                  # p. ej. el Excel antiguo
+        df["bref_id"] = None
+    df["bref_id"] = df["bref_id"].fillna("nombre:" + df["Name"].astype(str))
+    df = df.drop_duplicates(subset=["bref_id", "Season", "Tm"], keep="first")
     cols = [c for c in COLUMNAS if c in df.columns]
     temporadas = sorted(df["Season"].unique())
 
@@ -204,13 +210,15 @@ def guardar(con, df):
 
         # Un jugador es Hall of Fame si lo es en cualquiera de sus filas
         hof = (df["HOF"].map(lambda v: bool(v) if pd.notna(v) else False)
-               .groupby(df["Name"]).max()
+               .groupby(df["bref_id"]).max()
                if "HOF" in df.columns else {})
+        nombres = df.groupby("bref_id")["Name"].last()       # la grafía más reciente
         con.executemany(
-            """INSERT INTO jugadores (nombre, hof) VALUES (?, ?)
-               ON CONFLICT (nombre) DO UPDATE SET hof = MAX(hof, excluded.hof)""",
-            [(n, int(bool(hof.get(n, False)))) for n in df["Name"].unique()])
-        ids = dict(con.execute("SELECT nombre, id FROM jugadores"))
+            """INSERT INTO jugadores (bref_id, nombre_base, nombre, hof) VALUES (?, ?, ?, ?)
+               ON CONFLICT (bref_id) DO UPDATE SET nombre_base = excluded.nombre_base,
+                                                   hof = MAX(hof, excluded.hof)""",
+            [(b, n, n, int(bool(hof.get(b, False)))) for b, n in nombres.items()])
+        ids = dict(con.execute("SELECT bref_id, id FROM jugadores"))
 
         con.execute(f"DELETE FROM estadisticas WHERE temporada IN ({','.join('?' * len(temporadas))})",
                     temporadas)
@@ -219,9 +227,37 @@ def guardar(con, df):
         con.executemany(
             f"INSERT INTO estadisticas ({', '.join(destino)}) "
             f"VALUES ({', '.join('?' * len(destino))})",
-            [(ids[n], s, t, *valores) for n, s, t, valores in
-             zip(df["Name"], df["Season"], df["Tm"], filas.itertuples(index=False, name=None))])
+            [(ids[b], s, t, *valores) for b, s, t, valores in
+             zip(df["bref_id"], df["Season"], df["Tm"], filas.itertuples(index=False, name=None))])
+        renombrar_homonimos(con)
     return len(df)
+
+
+def renombrar_homonimos(con):
+    """Nombre que se muestra: el de Basketball-Reference y, si hay varios
+    jugadores que se llaman igual, su año de debut: 'Mike Dunleavy (1976)' y
+    'Mike Dunleavy (2002)'. (Se llama dentro de la transacción de guardar.)"""
+    filas = con.execute("""SELECT j.id, j.nombre_base, j.bref_id, MIN(t.anio)
+                           FROM jugadores j
+                           LEFT JOIN estadisticas e ON e.jugador_id = j.id
+                           LEFT JOIN temporadas t ON t.temporada = e.temporada
+                           GROUP BY j.id""").fetchall()
+    grupos = {}
+    for i, base, bref, debut in filas:
+        grupos.setdefault(base, []).append((i, bref, debut))
+    nuevos = []
+    for base, js in grupos.items():
+        if len(js) == 1:
+            nuevos.append((base, js[0][0]))
+            continue
+        debuts = [d for _, _, d in js]
+        for i, bref, debut in js:
+            nombre = f"{base} ({debut})" if debut is not None else f"{base} ({bref})"
+            if debut is not None and debuts.count(debut) > 1:       # mismo año: casi nunca
+                nombre = f"{base} ({debut}, {bref})"
+            nuevos.append((nombre, i))
+    con.executemany("UPDATE jugadores SET nombre = ? WHERE id = ? AND nombre <> ?",
+                    [(n, i, n) for n, i in nuevos])
 
 
 # ---------------------------------------------------------------------------
@@ -249,43 +285,13 @@ def guardar_meta(con, clave, valor):
         con.execute("INSERT OR REPLACE INTO meta (clave, valor) VALUES (?, ?)", (clave, str(valor)))
 
 
-def marcar_hof(con, nombres):
-    """Marca como Hall of Fame a los jugadores de la lista (no desmarca a nadie).
-    Devuelve cuántos jugadores de la base de datos están marcados en total."""
-    # Sin distinguir tildes: "Drazen Petrovic" = "Dražen Petrović"
-    buscados = {clave_nombre(n) for n in nombres}
-    ids = [(i,) for i, n in con.execute("SELECT id, nombre FROM jugadores") if clave_nombre(n) in buscados]
+def marcar_hof(con, codigos):
+    """Marca como Hall of Fame a los jugadores con esos códigos de
+    Basketball-Reference (no desmarca a nadie). Devuelve cuántos jugadores de
+    la base de datos están marcados en total."""
     with con:
-        con.executemany("UPDATE jugadores SET hof = 1 WHERE id = ?", ids)
+        con.executemany("UPDATE jugadores SET hof = 1 WHERE bref_id = ?", [(c,) for c in codigos])
     return con.execute("SELECT SUM(hof) FROM jugadores").fetchone()[0] or 0
-
-
-def unificar_duplicados(con):
-    """Junta los jugadores repetidos con y sin tildes (venían así del Excel):
-    se queda con el nombre con tildes y borra las filas repetidas."""
-    grupos = {}
-    for i, n in con.execute("SELECT id, nombre FROM jugadores"):
-        grupos.setdefault(clave_nombre(n), []).append((i, n))
-    unidos = 0
-    with con:
-        for filas in grupos.values():
-            if len(filas) < 2:
-                continue
-            # El que tiene tildes (más caracteres no ASCII) es el bueno
-            filas.sort(key=lambda f: -sum(ord(ch) > 127 for ch in f[1]))
-            bueno = filas[0][0]
-            for malo, _ in filas[1:]:
-                # Filas que el bueno ya tiene (misma temporada y equipo): sobran
-                con.execute("""DELETE FROM estadisticas WHERE jugador_id = ? AND EXISTS (
-                                 SELECT 1 FROM estadisticas b WHERE b.jugador_id = ?
-                                 AND b.temporada = estadisticas.temporada AND b.equipo = estadisticas.equipo)""",
-                            (malo, bueno))
-                con.execute("UPDATE estadisticas SET jugador_id = ? WHERE jugador_id = ?", (bueno, malo))
-                con.execute("UPDATE jugadores SET hof = MAX(hof, (SELECT hof FROM jugadores WHERE id = ?)) "
-                            "WHERE id = ?", (malo, bueno))
-                con.execute("DELETE FROM jugadores WHERE id = ?", (malo,))
-                unidos += 1
-    return unidos
 
 
 def borrar_sin_estadisticas(con):

@@ -24,11 +24,12 @@ Modelo relacional normalizado ([`schema.sql`](schema.sql)):
 
 ```
 equipos (codigo PK, nombre)
-jugadores (id PK, nombre UNIQUE, hof)
+jugadores (id PK, bref_id UNIQUE, nombre_base, nombre, hof)
 temporadas (temporada PK, anio, era)
 estadisticas (id PK, jugador_id FK, temporada FK, equipo FK, g, pts, trb, ast, per, ws, …)
 ```
 
+- **Cada jugador se identifica por su código de Basketball-Reference** (`bref_id`), no por el nombre: hay padres e hijos que se llaman igual (Mike Dunleavy) y homónimos (Bobby Jones). Si dos jugadores se llaman igual, se muestran con su año de debut: «Mike Dunleavy (1976)» y «Mike Dunleavy (2002)».
 - **Claves foráneas e índices**: el índice `(temporada, equipo)` hace que sacar una plantilla sea inmediato.
 - **Vista `v_estadisticas`**: une las cuatro tablas y **calcula en SQL las métricas propias** (MS, FDS, MG, PPR…), así nunca se desincronizan de los datos.
 - **Escritura en una transacción** (`nba_db.guardar`): al actualizar una temporada se borra y se vuelve a insertar entera. Si algo falla, no se guarda nada.
