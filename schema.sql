@@ -20,11 +20,17 @@ CREATE TABLE IF NOT EXISTS equipos (
     nombre  TEXT NOT NULL
 );
 
+-- Cada jugador se identifica por su código de Basketball-Reference, no por
+-- el nombre: hay padres e hijos (Mike Dunleavy) y homónimos (Bobby Jones).
 CREATE TABLE IF NOT EXISTS jugadores (
-    id      INTEGER PRIMARY KEY,
-    nombre  TEXT NOT NULL UNIQUE,
-    hof     INTEGER NOT NULL DEFAULT 0 CHECK (hof IN (0, 1))   -- Hall of Fame
+    id           INTEGER PRIMARY KEY,
+    bref_id      TEXT NOT NULL UNIQUE,      -- 'dunlemi01' (padre), 'dunlemi02' (hijo)
+    nombre_base  TEXT NOT NULL,             -- como sale en Basketball-Reference
+    nombre       TEXT NOT NULL,             -- el que se muestra: si hay homónimos,
+                                            -- con el año de debut, 'Mike Dunleavy (1976)'
+    hof          INTEGER NOT NULL DEFAULT 0 CHECK (hof IN (0, 1))   -- Hall of Fame
 );
+CREATE INDEX IF NOT EXISTS ix_jugadores_nombre ON jugadores (nombre);
 
 CREATE TABLE IF NOT EXISTS temporadas (
     temporada  TEXT PRIMARY KEY,            -- '1957-58'
@@ -67,6 +73,12 @@ CREATE TABLE IF NOT EXISTS estadisticas (
     obpm REAL, dbpm REAL, bpm REAL, vorp REAL,
 
     UNIQUE (jugador_id, temporada, equipo)
+);
+
+-- Datos de control (p. ej. cuándo se actualizó por última vez)
+CREATE TABLE IF NOT EXISTS meta (
+    clave  TEXT PRIMARY KEY,
+    valor  TEXT
 );
 
 -- Índices para las búsquedas habituales: plantilla de un equipo en una

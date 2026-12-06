@@ -23,6 +23,7 @@ python -m PyInstaller --onefile --windowed --noconfirm ^
   --add-data "nba.db;." ^
   --add-data "schema.sql;." ^
   --add-data "nba.ico;." ^
+  --hidden-import lxml.etree --hidden-import lxml.html --hidden-import lxml._elementpath ^
   --exclude-module matplotlib --exclude-module sklearn --exclude-module scipy ^
   --exclude-module IPython --exclude-module pytest --exclude-module openpyxl ^
   nba_gui.py
@@ -30,7 +31,9 @@ if errorlevel 1 goto error
 
 echo.
 echo Listo: dist\NBA 2K Equipos Clasicos.exe
-echo Los datos van dentro del .exe. Si pones un nba.db junto al .exe, se usa esa.
+echo Los datos van dentro del .exe y el programa los actualiza solo al abrirse
+echo (guarda la copia en %%LOCALAPPDATA%%\NBA2K Equipos Clasicos).
+echo Si pones un nba.db junto al .exe, se usa esa.
 pause
 exit /b 0
 
